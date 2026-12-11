@@ -95,6 +95,24 @@ jobs:
           "${RUNNER_TEMP}/goharness" verify --agent --timeout 45m ${BASE_REV:+--base "$BASE_REV"} > "${RUNNER_TEMP}/second.json"
           python3 -c 'import json,sys; a,b=[json.load(open(p)) for p in sys.argv[1:3]]; [d.pop("timing",None) for d in (a,b)]; sys.exit(0 if a==b else "two runs over one tree produced different reports")' "${RUNNER_TEMP}/first.json" "${RUNNER_TEMP}/second.json"
 
+  current-go:
+    # The pinned linter reads the export data of the Go releases that existed
+    # when it was built. This job runs the gate's own probe under the newest
+    # patch release, so the day Go outruns the pin is a red job here and not a
+    # user's first run.
+    name: newest Go patch release
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version: stable
+          check-latest: true
+      - run: go version
+      - run: go run ./cmd/goharness setup
+      - name: the pinned linter reads what this Go compiles
+        run: go run ./cmd/goharness doctor
+
   bypasses:
     name: bypass corpus
     runs-on: ubuntu-latest

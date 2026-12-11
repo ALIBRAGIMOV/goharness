@@ -2,13 +2,16 @@ package tool
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"runtime/debug"
+	"slices"
 	"strings"
 
 	"golang.org/x/vuln/scan"
@@ -44,13 +47,37 @@ func XVulnVersion() string {
 	return XVulnPin
 }
 
-// VulnFinding is one vulnerability the scanner attributed to a source position.
+// StdlibModule is the name the scanner gives the standard library.
+const StdlibModule = "stdlib"
+
+// VulnFinding is one vulnerability the scanned module can reach.
+//
+// The unit is the vulnerability in a module, never a call path. The scanner
+// reports one trace per vulnerable symbol and per route to it, so eleven
+// vulnerable releases of the standard library arrive as two hundred traces; the
+// remedy for all of them is one upgrade, and a report that prints the traces
+// buries the eleven decisions under the two hundred rows.
 type VulnFinding struct {
 	OSV     string
+	Summary string
+	// Module is the vulnerable module's path, or StdlibModule.
+	Module string
+	// Found and Fixed are the version in the build and the first one without the
+	// vulnerability, as the scanner spells them; Fixed is empty when no release
+	// fixes it yet.
+	Found string
+	Fixed string
+	// Package is the vulnerable package, the lexically first when several are.
 	Package string
-	File    string
-	Line    int
-	Message string
+	// Sites are the places in the scanned module the vulnerable code is reached
+	// from, sorted by file then line and without repeats.
+	Sites []VulnSite
+}
+
+// VulnSite is one position in the scanned module that reaches vulnerable code.
+type VulnSite struct {
+	File string
+	Line int
 }
 
 type vulnMessage struct {
@@ -59,13 +86,15 @@ type vulnMessage struct {
 		Summary string `json:"summary"`
 	} `json:"osv"`
 	Finding *struct {
-		OSV   string      `json:"osv"`
-		Trace []vulnFrame `json:"trace"`
+		OSV          string      `json:"osv"`
+		FixedVersion string      `json:"fixed_version"`
+		Trace        []vulnFrame `json:"trace"`
 	} `json:"finding"`
 }
 
 type vulnFrame struct {
 	Module   string `json:"module"`
+	Version  string `json:"version"`
 	Package  string `json:"package"`
 	Function string `json:"function"`
 	Position *struct {
@@ -123,10 +152,17 @@ func isVulnerabilitiesFound(err error) bool {
 	return errors.As(err, &coded) && coded.ExitCode() == vulnerabilitiesFoundExit
 }
 
+// parseVulnStream groups the scanner's traces into one finding per
+// vulnerability and module.
+//
+// Only a trace that names a function counts: the scanner also reports a module
+// that is merely required and a package that is merely imported, and neither
+// is reachable code. Order is by vulnerability then module, so two runs over
+// one tree produce one list.
 func parseVulnStream(stdout string) ([]VulnFinding, error) {
 	dec := jsontext.NewDecoder(strings.NewReader(stdout))
 	summaries := map[string]string{}
-	var findings []VulnFinding
+	grouped := map[string]*VulnFinding{}
 	for {
 		var msg vulnMessage
 		if err := json.UnmarshalDecode(dec, &msg); err != nil {
@@ -138,20 +174,51 @@ func parseVulnStream(stdout string) ([]VulnFinding, error) {
 		if msg.OSV != nil {
 			summaries[msg.OSV.ID] = msg.OSV.Summary
 		}
-		if msg.Finding == nil || len(msg.Finding.Trace) == 0 {
+		if msg.Finding == nil || len(msg.Finding.Trace) == 0 || msg.Finding.Trace[0].Function == "" {
 			continue
 		}
-		frame := msg.Finding.Trace[0]
-		if frame.Position == nil {
-			continue
+		vulnerable := msg.Finding.Trace[0]
+		key := msg.Finding.OSV + "\x00" + vulnerable.Module
+		finding, seen := grouped[key]
+		if !seen {
+			finding = &VulnFinding{
+				OSV: msg.Finding.OSV, Module: vulnerable.Module,
+				Found: vulnerable.Version, Fixed: msg.Finding.FixedVersion, Package: vulnerable.Package,
+			}
+			grouped[key] = finding
 		}
-		findings = append(findings, VulnFinding{
-			OSV:     msg.Finding.OSV,
-			Package: frame.Package,
-			File:    frame.Position.Filename,
-			Line:    frame.Position.Line,
-			Message: strings.TrimSpace(msg.Finding.OSV + ": " + summaries[msg.Finding.OSV]),
+		if vulnerable.Package < finding.Package {
+			finding.Package = vulnerable.Package
+		}
+		if site, ok := callSite(msg.Finding.Trace); ok && !slices.Contains(finding.Sites, site) {
+			finding.Sites = append(finding.Sites, site)
+		}
+	}
+	findings := make([]VulnFinding, 0, len(grouped))
+	for _, key := range slices.Sorted(maps.Keys(grouped)) {
+		finding := *grouped[key]
+		finding.Summary = summaries[finding.OSV]
+		slices.SortFunc(finding.Sites, func(a, b VulnSite) int {
+			return cmp.Or(strings.Compare(a.File, b.File), cmp.Compare(a.Line, b.Line))
 		})
+		findings = append(findings, finding)
 	}
 	return findings, nil
+}
+
+// callSite is the frame of the scanned module nearest the vulnerable code. A
+// trace runs from the vulnerable symbol outward, and the scanner gives a
+// version to every module but the ones under scan, whose positions it reports
+// relative to their own root.
+func callSite(trace []vulnFrame) (VulnSite, bool) {
+	for _, frame := range trace {
+		if frame.Version != "" || frame.Module == StdlibModule || frame.Position == nil {
+			continue
+		}
+		if frame.Position.Filename == "" {
+			continue
+		}
+		return VulnSite{File: frame.Position.Filename, Line: frame.Position.Line}, true
+	}
+	return VulnSite{}, false
 }

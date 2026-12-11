@@ -27,6 +27,7 @@ const (
 	RuleTestDeleted       = "GH-WEAK-003"
 	RuleToleranceWidened  = "GH-WEAK-004"
 	RuleMutantsSurvived   = "GH-MUT-001"
+	RuleMutantUnnoticed   = "GH-MUT-002"
 	RuleAPIBreak          = "GH-API-001"
 	RuleNewDependency     = "GH-DEP-001"
 	RuleBenchTimeDelta    = "GH-PERF-001"
@@ -365,6 +366,17 @@ func diffEvidenceRules() []Rule {
 			Lifecycle:      LifecycleRequired,
 			Consequence:    ConsequenceStructural,
 			Rationale:      "If every deliberate defect injected into the changed functions still passes the suite, the tests execute the code without observing it.",
+			Enforcement:    "overlay mutation engine (internal/verify)",
+			DocURL:         modelDoc,
+		},
+		{
+			ID:             RuleMutantUnnoticed,
+			Title:          "No test of a changed package observed a mutation of it",
+			Pack:           PackDiffEvidence,
+			Classification: ClassAdvisory,
+			Lifecycle:      LifecycleExperimental,
+			Consequence:    ConsequenceStructural,
+			Rationale:      "One killed mutant discharges the mutation obligation for a whole change. Where the change spans packages, a package whose own tests pass with a defect injected into what the change wrote there is code the suite executes without observing, and the kill that admitted the change happened in another package.",
 			Enforcement:    "overlay mutation engine (internal/verify)",
 			DocURL:         modelDoc,
 		},

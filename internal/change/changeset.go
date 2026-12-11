@@ -78,6 +78,15 @@ type ChangeSet struct {
 	// entry and every line of it counts as written; a file with no entry and no
 	// addition status had nothing added, only removed.
 	Added map[string][]LineRange
+	// NewModule says the base revision holds no module at this path or under
+	// this module path anywhere: the module is the change, the base side of
+	// every comparison is empty, and every finding is new.
+	NewModule bool
+	// MovedFrom is the repository-relative directory where the base revision
+	// holds a module of this module path, set when it is not this one. A moved
+	// module is not a new one, and the base it should be compared against is
+	// somewhere this run did not look.
+	MovedFrom string
 }
 
 // LineRange is an inclusive span of line numbers in the tree under

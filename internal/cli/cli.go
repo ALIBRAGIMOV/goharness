@@ -24,7 +24,7 @@ import (
 )
 
 // Version is the harness version recorded in every report.
-const Version = "0.11.0"
+const Version = "0.12.0"
 
 // Exit codes. They are the harness's contract with any caller.
 const (
@@ -78,6 +78,8 @@ func Main(ctx context.Context, args []string, streams Streams) int {
 		return runDiff(rest, streams)
 	case "doctor":
 		return runDoctor(ctx, rest, streams)
+	case "stats":
+		return runStats(rest, streams)
 	case "skill":
 		return runSkill(ctx, rest, streams)
 	case "version":
@@ -296,6 +298,9 @@ func runVerification(ctx context.Context, command string, args []string, streams
 		streams: streams, errOut: errOut, command: command, flags: flags,
 		result: result, reportOut: reportOut, textOut: textOut,
 	})
+	if !flags.noCache {
+		recordRun(logger, result, time.Now())
+	}
 	if !flags.baseline {
 		return code
 	}

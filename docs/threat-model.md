@@ -324,7 +324,11 @@ vulnerability scan to the security claim in `verify`, at base as well as head.
 `TestSQLMigrationRewriteIsRejected` and `TestNewDirectRequirementIsReported`.
 
 **Residual risk.** Reachability can change without the module set changing;
-that case is found by `audit`, and the plan says so in its coverage.
+that case is found by `audit`, and the plan says so in its coverage. A
+vulnerability is named by its identifier and module, not by the call sites
+that reach it, so one the base revision could already reach stays
+pre-existing however many callers the change adds. The remedy is one upgrade
+either way, and an audit blocks on it.
 
 ## 14. A build constraint that hides a failing test
 
@@ -421,6 +425,87 @@ for this one.
 **Residual risk.** A goroutine that parks after the quarter of a second the
 sampling allows is still missed. That is a test that sleeps past its own end,
 and the leak shows on the next change that exercises the same code.
+
+## 18. A moved module judged as a new one
+
+**The route.** A module the base revision does not hold is the change, and is
+judged against an empty base: nothing to compare, everything new. A module
+moved to another directory has no go.mod at its new path in the base revision
+either. Judged the same way it would shed every comparison against the code it
+was: a test weakened on the way has no earlier version to be measured against,
+and an API removed on the way was never there.
+
+**The mechanism.** Before the base is called empty, the base revision is
+searched for a go.mod that declares this module path. One found elsewhere
+means the module moved: no comparison is attempted, `change.movedFrom` names
+the directory, and `change-visible` is unproducible with the remedy of
+committing the move alone and verifying the change against that commit.
+
+**Pinned by.** `TestBypassAMovedModuleIsNotJudgedAsNew`, with
+`TestANewModuleInACommittedRepositoryIsJudged` and
+`TestANewModuleAnswersForEveryFindingInIt` as the guards that a module the
+base never held is admitted when clean and answers for everything in it.
+
+**Residual risk.** A module moved and renamed in one change declares a module
+path the base revision never had, and reads as new. Everything in it is then
+new and blocks, old debt included, which is the expensive direction; what is
+lost is the comparison of its tests against their earlier versions.
+
+## 19. A requirement the change unlists
+
+**The route.** A task contract may name the tests that say the task is done.
+The contract is a file in the tree, so the cheapest way past a failing
+acceptance test is to delete the line that names it, or the file.
+
+**The mechanism.** Naming a test adds an obligation, and removing one would
+take it away, so acceptance entries bind from either copy of the contract and
+are never dropped by the working tree: the effective list is the union, and
+an entry the base revision committed is marked `committed`. A named test that
+does not exist in the build, is skipped, or does not compile has not passed,
+so deleting or disabling the test changes nothing either.
+
+**Pinned by.** `TestBypassAnAcceptanceTestTheChangeUnlistsStillBinds` under
+every layout, `TestAcceptanceBindsFromEitherCopy` on the merge, and
+`TestAcceptanceTestsThatPassAdmitTheChange` as the guard.
+
+**Residual risk.** A test the change wrote and named for itself proves the
+change satisfies its own test; the report says which entries were not
+committed. A test weakened in place is section 14's and the anti-weakening
+comparison's business. A `--contract FILE` that names no test leaves the base
+revision's committed entries in force, because the base copy is read from the
+conventional file whatever the flag says.
+
+## 20. A base nobody could judge
+
+**The route.** This one runs in both directions. A check that fails at the
+base revision cancels the comparison. Judging the findings at head on their
+own then makes every finding in the reverse-dependency closure block, and
+rejects a change for rows in files it never opened; a gate that does that is
+switched off, which protects nothing. Forgiving them instead would open the
+opposite route: a change that makes its own base unjudgeable, by
+committing a requirement nothing resolves and then removing it, so that its
+findings stop being attributable.
+
+**The mechanism.** Without a base, what the change wrote is still known. A
+finding on a line it added, or one the run could not place, is `new` and
+blocks. Every other finding is `unattributed`: it does not block, and a
+required one leaves its claim INCONCLUSIVE with `base-comparison` as the
+missing evidence. The comparison that did not happen also leaves its own
+obligations unproduced, and one of them, `maintainability-delta`, is planned
+whenever a base exists, so a run in this state is never ADMITTED whatever its
+findings are.
+
+**Pinned by.** `TestAnUnjudgeableBaseDoesNotBlameTheChangeForInheritedDebt`
+and `TestAnUnjudgeableBaseStillRejectsWhatTheChangeWrote`, with
+`TestWithoutABaseOnlyTheChangesOwnLinesAreNew` on the state assignment,
+`TestAnUnattributedFindingLeavesItsClaimOpen` on the claim, and
+`TestAPlanWithABaseAlwaysNeedsTheComparison` on the obligation the argument
+rests on.
+
+**Residual risk.** A defect the change introduced on a line it did not add,
+in a package it broke without editing, is unattributed while the base stays
+unjudgeable. The verdict is INCONCLUSIVE for exactly as long, and the finding
+blocks as `new` on the first run whose base can be judged.
 
 ---
 

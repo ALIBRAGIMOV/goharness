@@ -1,6 +1,7 @@
 package admission
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -9,6 +10,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"unicode"
 )
 
 // ContractFileName is the conventional location of a task contract.
@@ -45,14 +47,30 @@ func DefaultBudget() Budget {
 	return Budget{MaxTimeIncreasePercent: 15, MaxAllocIncreasePercent: 10}
 }
 
+// AcceptanceTest names one test that has to pass before the task is done.
+type AcceptanceTest struct {
+	// Package is the module-relative directory of the test's package, "." for
+	// the module root.
+	Package string
+	// Test is the name of a top-level test function.
+	Test string
+	// Committed says the base revision's contract already named this test, so
+	// the change under verification did not choose its own acceptance.
+	Committed bool
+}
+
 // TaskContract is what the change claims to accomplish. The zero value is the
 // implicit default contract: no declared scope, no declared risks, no API
 // breaks allowed.
 type TaskContract struct {
-	Source          ContractSource
-	Goal            string
-	DeclaredScope   []string
-	DeclaredRisks   []RiskDomain
+	Source        ContractSource
+	Goal          string
+	DeclaredScope []string
+	DeclaredRisks []RiskDomain
+	// Acceptance is the tests that say the task is done. They bind from either
+	// copy of the contract and are never dropped by the working tree: naming a
+	// test can only add an obligation, and removing one would take it away.
+	Acceptance      []AcceptanceTest
 	Budgets         map[string]Budget
 	AllowAPIBreak   bool
 	AllowPolicyEdit bool
@@ -147,7 +165,33 @@ func Merge(base, head TaskContract) TaskContract {
 		out.DeclaredScope = base.DeclaredScope
 	}
 	out.DeclaredRisks = mergedRisks(base, head)
+	out.Acceptance = mergedAcceptance(base, head)
 	out.IgnoredGrants = ignoredGrants(base, head)
+	return out
+}
+
+// mergedAcceptance is every acceptance test either copy names, the base
+// revision's marked as committed. A working tree that deletes an entry, or the
+// whole contract, leaves the base revision's entries in force.
+func mergedAcceptance(base, head TaskContract) []AcceptanceTest {
+	var out []AcceptanceTest
+	add := func(tests []AcceptanceTest, committed bool) {
+		for _, test := range tests {
+			named := slices.ContainsFunc(out, func(have AcceptanceTest) bool {
+				return have.Package == test.Package && have.Test == test.Test
+			})
+			if named {
+				continue
+			}
+			test.Committed = committed
+			out = append(out, test)
+		}
+	}
+	add(base.Acceptance, base.Source == ContractFromBase)
+	add(head.Acceptance, false)
+	slices.SortFunc(out, func(a, b AcceptanceTest) int {
+		return cmp.Or(strings.Compare(a.Package, b.Package), strings.Compare(a.Test, b.Test))
+	})
 	return out
 }
 
@@ -251,7 +295,7 @@ func ParseContract(src []byte, source ContractSource) (TaskContract, error) {
 
 func isContractSection(key string) bool {
 	switch key {
-	case "scope", "risks", "budgets":
+	case "scope", "risks", "budgets", "acceptance":
 		return true
 	}
 	return false
@@ -308,10 +352,54 @@ func appendContractItem(c *TaskContract, section, item string, lineNo int) error
 			return fmt.Errorf("%s line %d: unknown risk domain %q", ContractFileName, lineNo, item)
 		}
 		c.DeclaredRisks = append(c.DeclaredRisks, domain)
+	case "acceptance":
+		test, err := parseAcceptance(item)
+		if err != nil {
+			return fmt.Errorf("%s line %d: %w", ContractFileName, lineNo, err)
+		}
+		c.Acceptance = append(c.Acceptance, test)
 	default:
 		return fmt.Errorf("%s line %d: list item outside a list-valued key", ContractFileName, lineNo)
 	}
 	return nil
+}
+
+// parseAcceptance reads "DIR TestName": the package directory relative to the
+// module root, then one top-level test function. The shape is checked here so
+// that a misspelt entry is an error about the contract, where the author is
+// looking, and not a test that silently never runs.
+func parseAcceptance(item string) (AcceptanceTest, error) {
+	fields := strings.Fields(item)
+	if len(fields) != 2 {
+		return AcceptanceTest{}, fmt.Errorf("acceptance entry %q must be a package directory and a test name", item)
+	}
+	dir, name := path.Clean(fields[0]), fields[1]
+	if path.IsAbs(dir) || dir == ".." || strings.HasPrefix(dir, "../") {
+		return AcceptanceTest{}, fmt.Errorf("acceptance package %q must be a directory inside the module", fields[0])
+	}
+	if !isTestName(name) {
+		return AcceptanceTest{}, fmt.Errorf("acceptance test %q must name a top-level Test function", name)
+	}
+	return AcceptanceTest{Package: dir, Test: name}, nil
+}
+
+// isTestName reports a name go test would run as a top-level test: Test, then
+// nothing or something that does not begin with a lower-case letter.
+func isTestName(name string) bool {
+	rest, ok := strings.CutPrefix(name, "Test")
+	if !ok {
+		return false
+	}
+	for i, r := range rest {
+		letter := r == '_' || unicode.IsLetter(r)
+		if i == 0 && unicode.IsLower(r) {
+			return false
+		}
+		if !letter && !unicode.IsDigit(r) {
+			return false
+		}
+	}
+	return true
 }
 
 func setContractBudget(c *TaskContract, benchmark, key, value string, lineNo int) error {

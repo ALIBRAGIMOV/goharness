@@ -35,7 +35,7 @@ func TestVersionPrintsEveryPin(t *testing.T) {
 		t.Fatalf("exit = %d, want %d", code, cli.ExitAdmitted)
 	}
 	for _, want := range []string{
-		cli.Version, policy.UberGuideCommit, report.SchemaID, "2.13.2",
+		cli.Version, policy.UberGuideCommit, report.SchemaID, "2.16.0",
 		tool.XVulnVersion(), leakcheck.Method,
 	} {
 		if !strings.Contains(out, want) {
@@ -271,6 +271,21 @@ func newFixtureRepo(t *testing.T) string {
 	dir, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
 		t.Fatalf("resolving temp dir: %v", err)
+	}
+	// A fixture run must not file its record, or its base evidence, in the
+	// developer's own cache: the record would be counted by their
+	// `goharness stats` as a run of theirs. The pinned linter is the one thing
+	// that cache legitimately supplies, so it is resolved first and handed over
+	// by path. A case that already chose a cache keeps it.
+	if os.Getenv(toolcache.EnvCacheRoot) == "" {
+		// Discovery is asked even where the checkout has no .tools directory, as
+		// on a CI runner: the provisioned cache is then the only source there is.
+		if root, _ := repoRoot(); os.Getenv(tool.GolangciLintEnvVar) == "" {
+			if discovered, err := tool.DiscoverGolangci(root); err == nil {
+				t.Setenv(tool.GolangciLintEnvVar, discovered.Path)
+			}
+		}
+		t.Setenv(toolcache.EnvCacheRoot, filepath.Join(t.TempDir(), "goharness-cache"))
 	}
 	writeFile(t, filepath.Join(dir, "go.mod"), "module example.com/clifixture\n\ngo 1.26\n")
 	writeFile(t, filepath.Join(dir, "lib", "lib.go"), fixtureSource)

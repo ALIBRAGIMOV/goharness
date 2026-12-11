@@ -59,9 +59,17 @@ type MutationCoverage struct {
 	// Targets counts the changed functions offered to the mutation operators.
 	Targets int `json:"targets"`
 	// Mutants counts the defects generated from them.
-	Mutants  int `json:"mutants"`
-	Ran      int `json:"ran"`
-	Killed   int `json:"killed"`
+	Mutants int `json:"mutants"`
+	// Packages counts the changed packages a mutant was generated in, and
+	// PackagesNoticed the ones where a test failed on one. One kill discharges
+	// the obligation, so the pair is what says how much of a change that spans
+	// packages the tests were shown to observe.
+	Packages        int `json:"packages"`
+	PackagesNoticed int `json:"packagesNoticed"`
+	Ran             int `json:"ran"`
+	Killed          int `json:"killed"`
+	// Survived counts the mutants no test noticed in a package where no test
+	// noticed any.
 	Survived int `json:"survived"`
 	Unbuilt  int `json:"unbuilt"`
 	TimedOut int `json:"timedOut"`

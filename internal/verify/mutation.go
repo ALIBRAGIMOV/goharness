@@ -77,6 +77,10 @@ type mutationOutcome struct {
 	// unconfirmed counts mutants that survived the tests nearest them and whose
 	// wider search did not finish, so neither answer was established.
 	unconfirmed int
+	// packages names every package a mutant was generated in, and noticed the
+	// ones where a test failed on one.
+	packages map[string]bool
+	noticed  map[string]bool
 }
 
 // runMutants offers every mutant to the tests written for the code it damaged,
@@ -109,9 +113,23 @@ func (c *comparison) runMutants(ctx context.Context, mutants []analyze.Mutant) (
 			return checkResult{}, err
 		}
 	} else {
-		outcome.survived = nil
+		outcome.survived = unnoticed(survivors, outcome.noticed)
 	}
 	return c.mutationResult(outcome), nil
+}
+
+// unnoticed keeps the survivors of the packages where no test noticed any
+// mutant. A survivor beside a kill in its own package is one site the tests
+// miss in code they are otherwise shown to observe; a package with survivors
+// and no kill is code the tests were not shown to observe at all.
+func unnoticed(survivors []candidate, noticed map[string]bool) []analyze.Mutant {
+	var out []analyze.Mutant
+	for _, s := range survivors {
+		if !noticed[s.mutant.Package] {
+			out = append(out, s.mutant)
+		}
+	}
+	return out
 }
 
 // candidate is a mutant that survived the tests closest to it, kept with the
@@ -122,18 +140,25 @@ type candidate struct {
 }
 
 // runNearPass offers each mutant to the tests of the package it damaged, and
-// stops at the first kill. One kill is the whole of what this claim asks for, so
-// every further near run would spend another pass of a package's tests to
-// establish something already established. On a healthy change that is the
-// difference between one run of one package and sixteen.
+// leaves a package alone once one of its mutants has been killed.
+//
+// One kill discharges the obligation. Ending the whole pass there admits a
+// change of many packages on one mutant in the first of them, while the report
+// counts every mutant that was generated. Stopping per package keeps the price
+// of a healthy single-package change at one test run and makes the evidence of
+// a wide change say which of its packages a test was seen to watch. After the first kill a package whose mutant ran out of time is left
+// alone as well: the obligation is already met, and what remains is depth that
+// is not worth another minute of a slow suite.
 func (c *comparison) runNearPass(
 	ctx context.Context, dir string, mutants []analyze.Mutant,
 ) (mutationOutcome, []candidate, error) {
-	var outcome mutationOutcome
+	outcome := mutationOutcome{packages: map[string]bool{}, noticed: map[string]bool{}}
+	settled := map[string]bool{}
 	var survivors []candidate
 	for i, mutant := range mutants {
-		if budgetExhausted(ctx) {
-			break
+		outcome.packages[mutant.Package] = true
+		if settled[mutant.Package] || budgetExhausted(ctx) {
+			continue
 		}
 		scope := c.nearScope(mutant)
 		if len(scope) == 0 {
@@ -146,12 +171,14 @@ func (c *comparison) runNearPass(
 		switch {
 		case attempt.timedOut:
 			outcome.timedOut++
+			settled[mutant.Package] = outcome.killed > 0
 		case attempt.unbuilt:
 			outcome.unbuilt++
 		case attempt.killed:
 			outcome.ran++
 			outcome.killed++
-			return outcome, nil, nil
+			outcome.noticed[mutant.Package] = true
+			settled[mutant.Package] = true
 		case attempt.ran:
 			outcome.ran++
 			outcome.survived = append(outcome.survived, mutant)
@@ -297,6 +324,7 @@ func (c *comparison) headPackageHasTests(pkgPath string) bool {
 func (c *comparison) mutationResult(outcome mutationOutcome) checkResult {
 	result := c.mutationVerdict(outcome)
 	result.mutation = &MutationCoverage{
+		Packages: len(outcome.packages), PackagesNoticed: len(outcome.noticed),
 		Ran: outcome.ran, Killed: outcome.killed, Survived: len(outcome.survived),
 		Unbuilt: outcome.unbuilt, TimedOut: outcome.timedOut,
 	}
@@ -320,7 +348,7 @@ func (c *comparison) mutationVerdict(outcome mutationOutcome) checkResult {
 			"no test covered the mutated packages within the mutation budget",
 			"add a test that exercises the changed functions, then run verify again")}
 	case outcome.killed > 0:
-		return checkResult{}
+		return checkResult{evidence: c.unnoticedEvidence(outcome.survived)}
 	case len(outcome.survived) == 0:
 		return checkResult{unproducible: mutationUnproducible(
 			fmt.Sprintf("%d mutant(s) survived the tests nearest them and the wider search did not finish in time",
@@ -337,6 +365,24 @@ func (c *comparison) mutationVerdict(outcome mutationOutcome) checkResult {
 		}
 		return checkResult{evidence: out}
 	}
+}
+
+// unnoticedEvidence reports, as advisory rows, the mutants that survived in
+// packages where no test noticed any, in a change another package's kill
+// already admitted. Only the package's own tests were tried: the wider search
+// is paid for when nothing was killed anywhere, and saying more than "its own
+// tests" here would claim a search that was not made.
+func (c *comparison) unnoticedEvidence(survived []analyze.Mutant) []evidence.Evidence {
+	reported := survivorsWithin(survived, maxReportedSurvivors)
+	out := make([]evidence.Evidence, 0, len(reported))
+	for _, mutant := range reported {
+		out = append(out, c.head.engine.Policy.Decorate(c.head.newEvidence(
+			policy.RuleMutantUnnoticed, "go test -overlay", tool.GoVersion(),
+			evidence.SeverityWarning, mutant.File, mutant.Line, 0, "",
+			"the tests of this package still pass with "+mutant.Description+
+				", and no mutant of what the change wrote in this package was noticed by them")))
+	}
+	return out
 }
 
 func mutationUnproducible(reason, remedy string) []admission.Unproducible {

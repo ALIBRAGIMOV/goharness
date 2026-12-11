@@ -23,6 +23,7 @@ const (
 	ProducerMetrics      = "metrics"
 	ProducerClone        = "clone-scan"
 	ProducerScope        = "scope-scan"
+	ProducerAcceptance   = "acceptance"
 	ProducerPolicyGuard  = "policy-guard"
 	ProducerVisibility   = "change-visibility"
 	ProducerMigration    = "migration-scan"
@@ -63,6 +64,12 @@ type PlanInput struct {
 	Contract      TaskContract
 	Risks         RiskProfile
 	BaseAvailable bool
+	// BaseEmpty records that the base revision holds nothing of this module, so
+	// the module is the change. An obligation that measures a difference from
+	// what the base held (an API it exported, a test it ran, a benchmark it
+	// measured, a function it had) has no subject then; one that asks about the
+	// change alone still does.
+	BaseEmpty bool
 	// HasDiff records that the run has a real change set to reason about, as
 	// opposed to a whole tree taken as the subject. Obligations about the change
 	// itself have no subject without one.
@@ -119,10 +126,8 @@ func BuildPlan(in PlanInput) VerificationPlan {
 		add(KindChangeVisible, ProducerVisibility, DimCorrectness,
 			"a change is only judged where the toolchain can see it")
 	}
-	if in.Contract.HasScope() {
-		add(KindScopeConformance, ProducerScope, DimRequirements, "the contract declares a scope")
-	}
-	if in.BaseAvailable {
+	addContractObligations(in.Contract, add)
+	if in.BaseAvailable && !in.BaseEmpty {
 		add(KindMaintainDelta, ProducerMaintainable, DimMaintainability,
 			"a base revision exists, so maintainability can be compared")
 	}
@@ -153,6 +158,18 @@ func BuildPlan(in PlanInput) VerificationPlan {
 
 type addFunc func(kind EvidenceKind, producer string, claim Dimension, because string)
 
+// addContractObligations plans what a task contract asks for beyond the strict
+// policy. Both are the requirements-compliance claim, and without a contract
+// that says either the claim has no subject.
+func addContractObligations(contract TaskContract, add addFunc) {
+	if contract.HasScope() {
+		add(KindScopeConformance, ProducerScope, DimRequirements, "the contract declares a scope")
+	}
+	if len(contract.Acceptance) > 0 {
+		add(KindAcceptance, ProducerAcceptance, DimRequirements, "the contract names acceptance tests")
+	}
+}
+
 func addRiskObligations(plan *VerificationPlan, in PlanInput, add addFunc) {
 	risks := in.Risks
 	if risks.Has(RiskConcurrency) {
@@ -171,14 +188,17 @@ func addRiskObligations(plan *VerificationPlan, in PlanInput, add addFunc) {
 		add(KindTxPairing, ProducerNative, DimOperability, "the change touches persistence")
 		add(KindMigrationOrder, ProducerMigration, DimOperability, "the change touches persistence")
 	}
-	if risks.Has(RiskPublicAPI) && in.BaseAvailable {
+	compared := in.BaseAvailable && !in.BaseEmpty
+	if risks.Has(RiskPublicAPI) && compared {
 		add(KindAPICompat, ProducerAPICompat, DimArchitecture, "the change alters exported API")
 	}
-	if risks.Has(RiskTests) && in.BaseAvailable {
+	if risks.Has(RiskTests) && compared {
 		add(KindAntiWeakening, ProducerAntiWeaken, DimTestEffectiveness, "the change edits tests")
+	}
+	if risks.Has(RiskTests) && in.BaseAvailable {
 		add(KindMutationSignal, ProducerMutation, DimTestEffectiveness, "the change edits tests")
 	}
-	if risks.Has(RiskHotPath) && in.BaseAvailable {
+	if risks.Has(RiskHotPath) && compared {
 		add(KindBenchDelta, ProducerBenchmark, DimPerformance, "the change touches a benchmarked path")
 		add(KindAllocDelta, ProducerBenchmark, DimPerformance, "the change touches a benchmarked path")
 	}
@@ -203,6 +223,7 @@ func checksFor(obligations []RequiredEvidence) []PlannedCheck {
 		ProducerMetrics:      {ID: ProducerMetrics, Tool: "goharness"},
 		ProducerClone:        {ID: ProducerClone, Tool: "goharness"},
 		ProducerScope:        {ID: ProducerScope, Tool: "goharness"},
+		ProducerAcceptance:   {ID: ProducerAcceptance, Tool: "go test", DependsOn: []string{ProducerCompile}},
 		ProducerPolicyGuard:  {ID: ProducerPolicyGuard, Tool: "goharness"},
 		ProducerVisibility:   {ID: ProducerVisibility, Tool: "go/build"},
 		ProducerMigration:    {ID: ProducerMigration, Tool: "goharness"},

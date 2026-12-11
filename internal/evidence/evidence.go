@@ -32,6 +32,11 @@ const (
 	StateNew         State = "new"
 	StatePreexisting State = "preexisting"
 	StateFixed       State = "fixed"
+	// StateUnattributed is a finding off the lines the change wrote, in a run
+	// whose base revision should have been judged and could not be. Whether it
+	// predates the change is not known, and saying either would be a guess: it
+	// neither blocks as new nor is forgiven as debt, and its claim stays open.
+	StateUnattributed State = "unattributed"
 	// StateUncompared is the zero value: the run performed no base comparison,
 	// so every finding is judged on its own.
 	StateUncompared State = ""

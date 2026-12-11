@@ -57,7 +57,8 @@ repository finishes, add `--report report.json` and run it detached.
 The task is complete only when the verdict is ADMITTED and
 `sufficientForCompletion` is true. Resolve every FAIL and every INCONCLUSIVE
 claim in the JSON document. `goharness fast` is a loop aid; it is never
-sufficient to finish.
+sufficient to finish. A detached or wrapped job ends with the wrapper's exit
+status, not the gate's: the verdict is in the report.
 
 ## Write to the standard
 
@@ -71,8 +72,16 @@ what one rule defends and the compliant pattern where one exists.
 
 In `--agent` mode stdout is exactly one `goharness.report/v2` document and the
 human report goes to stderr. If the run could not start, stdout is empty and
-the exit code is 2, so check the exit code before parsing. Work the document
-in this order:
+the exit code is 2, so check the exit code before parsing. Read this first;
+it is everything a repair needs and the same size on any repository:
+
+    jq '{verdict, sufficientForCompletion,
+         claims: [.claims[] | select(.state == "FAIL" or .state == "INCONCLUSIVE")
+                  | {dimension, state, reason}],
+         unproducible, failures,
+         blocking: [.evidence[] | select(.blocking) | {ruleId, file, line, message, fix}]}' report.json
+
+Work the document in this order:
 
 1. `sufficientForCompletion` - the task may be called done only when it is
    true.
@@ -85,7 +94,10 @@ in this order:
 5. `evidence[]` - already in consequence order: silent-loss, unsafe-behavior,
    structural, hygiene. Work it in that order. `blocking: false` is advisory
    or pre-existing debt and does not have to be fixed. `state` says whether
-   the base revision already had the finding; `origin` says how close it sits
+   the base revision already had the finding, and `unattributed` means the
+   base could not be judged: not yours to fix, and the claim stays
+   INCONCLUSIVE until the failure marked `at the base revision` is cleared.
+   `origin` says how close it sits
    to what you wrote (`added-line`, `changed-file`, `changed-package`,
    `untouched`). `new` plus `untouched` is a package the change broke without
    editing, and it blocks.
@@ -121,6 +133,9 @@ INCONCLUSIVE, not admitted.
   is a person's commit, never yours.
 - **Never weaken a test to pass it**, and never exclude a test file with a
   build constraint: the deletion is reported.
+- **Never unlist a requirement.** A test named under `acceptance:` in
+  `goharness.task.yaml` binds until it passes; an entry committed at the base
+  revision stays in force when the line or the file is deleted.
 ```
 
 ---
@@ -146,7 +161,15 @@ they usually matter:
 reports by fingerprint and states what was fixed, introduced and remains. It
 exits 1 when blocking evidence was introduced and 2 when a report could not
 be read. A supervisor that wants to verify an agent's account of its own
-progress runs that rather than reading the account.
+progress runs that rather than reading the account. `goharness stats` adds up
+the record every run leaves in the local cache: verdicts, how many tasks were
+admitted on the first run, how many runs the others took, and what blocked
+them first.
+
+**Saying what done means.** The gate judges whether a change is safe to admit.
+Whether it is the change that was asked for is the contract's to say: commit
+a `goharness.task.yaml` that names the acceptance tests before handing the
+task over, failing if need be, and the agent cannot finish until they pass.
 
 **Why the fragment says "never".** The threat model of this gate is the
 operator: an agent optimising "pass with minimum effort" reaches for the gate

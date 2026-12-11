@@ -265,6 +265,96 @@ func keepLeafFailures(failures []TestFailure) []TestFailure {
 	return out
 }
 
+// TestState is what go test reported for one test it was asked for by name.
+type TestState string
+
+// Outcomes of a named test.
+const (
+	TestPassed  TestState = "passed"
+	TestFailed  TestState = "failed"
+	TestSkipped TestState = "skipped"
+	// TestAbsent is a name no test in the build answered to: a misspelling, a
+	// deleted test, or a file a build constraint leaves out.
+	TestAbsent TestState = "absent"
+	// TestUnbuilt is a package whose tests did not compile, so nothing ran.
+	TestUnbuilt TestState = "unbuilt"
+)
+
+// NamedTest is the outcome of one named test, with what it printed when the
+// outcome is a failure.
+type NamedTest struct {
+	State  TestState
+	Output string
+}
+
+// RunNamedTests runs the named top-level tests of one package pattern and
+// reports what happened to each of them.
+//
+// Every name gets an outcome. go test exits zero when a -run pattern matches
+// nothing, so a caller that reads the exit status alone takes a test that does
+// not exist for one that passed; only a pass event carrying the name says the
+// test ran and passed.
+func RunNamedTests(ctx context.Context, runner Runner, dir, pattern string, names []string) (map[string]NamedTest, error) {
+	args := []string{"test", "-json", "-count=1", "-vet=off"}
+	if _, bounded := ctx.Deadline(); bounded {
+		args = append(args, "-timeout=0")
+	}
+	args = append(args, "-run", "^("+strings.Join(names, "|")+")$", pattern)
+	res, err := runner.Run(ctx, Command{Dir: dir, Name: "go", Args: args})
+	if err != nil {
+		return nil, err
+	}
+	out, err := parseNamedTests(res.Stdout, names)
+	if err != nil {
+		return nil, fmt.Errorf("%w (go test exit %d, stderr: %s)",
+			err, res.ExitCode, strings.TrimSpace(firstLines(res.Stderr, 10)))
+	}
+	return out, nil
+}
+
+func parseNamedTests(stdout string, names []string) (map[string]NamedTest, error) {
+	out := make(map[string]NamedTest, len(names))
+	for _, name := range names {
+		out[name] = NamedTest{State: TestAbsent}
+	}
+	dec := jsontext.NewDecoder(strings.NewReader(stdout))
+	output := map[string][]string{}
+	unbuilt := false
+	for {
+		var ev testEvent
+		if err := json.UnmarshalDecode(dec, &ev); err != nil {
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			return nil, fmt.Errorf("decoding go test JSON: %w", err)
+		}
+		if ev.Action == "build-fail" || (ev.Action == "fail" && ev.FailedBuild != "") {
+			unbuilt = true
+		}
+		if _, asked := out[ev.Test]; !asked {
+			continue
+		}
+		switch ev.Action {
+		case "output":
+			output[ev.Test] = append(output[ev.Test], ev.Output)
+		case "pass":
+			out[ev.Test] = NamedTest{State: TestPassed}
+		case "skip":
+			out[ev.Test] = NamedTest{State: TestSkipped}
+		case "fail":
+			out[ev.Test] = NamedTest{State: TestFailed, Output: strings.Join(output[ev.Test], "")}
+		}
+	}
+	if unbuilt {
+		for name, result := range out {
+			if result.State == TestAbsent {
+				out[name] = NamedTest{State: TestUnbuilt}
+			}
+		}
+	}
+	return out, nil
+}
+
 // RunModTidy checks module tidiness without writing anything.
 func RunModTidy(ctx context.Context, runner Runner, dir string) (string, error) {
 	res, err := runner.Run(ctx, Command{Dir: dir, Name: "go", Args: []string{"mod", "tidy", "-diff"}})

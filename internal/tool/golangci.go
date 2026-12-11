@@ -18,7 +18,7 @@ import (
 
 // GolangciLintPin is the exact golangci-lint version the harness trusts. Any
 // other version yields INCONCLUSIVE rather than a silently different verdict.
-const GolangciLintPin = "2.13.2"
+const GolangciLintPin = "2.16.0"
 
 // GolangciLintEnvVar overrides binary discovery.
 const GolangciLintEnvVar = "GOHARNESS_GOLANGCI_LINT"
@@ -46,11 +46,20 @@ func StrictConfigDigest() string {
 	return hex.EncodeToString(sum[:])
 }
 
+// ErrExportData reports a linter that cannot decode what the go command on
+// PATH compiles. It then loads no package, and whatever it prints is about its
+// own build and not about the code.
+var ErrExportData = errors.New("golangci-lint cannot read the export data the go command on PATH writes")
+
 // Golangci is a discovered golangci-lint executable.
 type Golangci struct {
 	Path    string
 	Version string
-	Source  string
+	// BuiltWith is the Go release the binary says it was compiled with, empty
+	// when its version line does not say. It bounds the export data the linter
+	// can read, and is reported so that a mismatch names both sides.
+	BuiltWith string
+	Source    string
 	// SHA256 is the hash the executable was accepted on, recorded in the report
 	// so a verdict is attributable to the exact binary that produced it.
 	SHA256 string
@@ -171,6 +180,7 @@ func (g Golangci) ResolveVersion(ctx context.Context, runner Runner) (Golangci, 
 			res.ExitCode, strings.TrimSpace(res.Stderr+res.Stdout))
 	}
 	g.Version = parseGolangciVersion(res.Stdout + res.Stderr)
+	g.BuiltWith = parseGolangciBuiltWith(res.Stdout + res.Stderr)
 	if g.Version == "" {
 		return g, fmt.Errorf("could not parse golangci-lint version from %q", strings.TrimSpace(res.Stdout))
 	}
@@ -193,6 +203,16 @@ func parseGolangciVersion(out string) string {
 		}
 	}
 	return ""
+}
+
+// parseGolangciBuiltWith reads the Go release out of "built with go1.27.4".
+func parseGolangciBuiltWith(out string) string {
+	_, rest, found := strings.Cut(out, "built with ")
+	if !found {
+		return ""
+	}
+	release, _, _ := strings.Cut(rest, " ")
+	return strings.TrimSpace(release)
 }
 
 // GolangciIssue is one finding from the JSON report.
@@ -253,9 +273,8 @@ func RunGolangci(ctx context.Context, runner Runner, g Golangci, dir, configPath
 		return nil, fmt.Errorf("decoding golangci-lint JSON report: %w", err)
 	}
 	if fault, ok := exportDataFault(report.Issues); ok {
-		return nil, fmt.Errorf("golangci-lint %s cannot read the export data the go command on PATH writes, "+
-			"so it judged no code; run the gate under the Go release `golangci-lint version` says it was built with: %s",
-			g.Version, firstLines(fault.Text, 1))
+		return nil, fmt.Errorf("%w, so golangci-lint %s judged no code; `goharness doctor` names both releases "+
+			"and the way out: %s", ErrExportData, g.Version, firstLines(fault.Text, 1))
 	}
 	return report.Issues, nil
 }
@@ -272,6 +291,47 @@ func exportDataFault(issues []GolangciIssue) (GolangciIssue, bool) {
 		}
 	}
 	return GolangciIssue{}, false
+}
+
+// probeSource is the smallest package that makes the linter load export data:
+// it imports the standard library, and the standard library's export data is
+// what a newer toolchain writes in a format an older linter cannot read.
+const probeSource = `// Package probe exists to be linted once.
+package probe
+
+import "strconv"
+
+// Label renders n.
+func Label(n int) string {
+	return strconv.Itoa(n)
+}
+`
+
+// ProbeGolangci lints one synthetic module with the strict configuration and
+// reports whether the linter could load it.
+//
+// Comparing version numbers cannot answer this. A linter reads the export data
+// of the toolchain on PATH, a patch release of Go may change that format, and
+// whether this binary can read this toolchain's output is known only by asking
+// it to. A failure wraps ErrExportData when that is what went wrong.
+func ProbeGolangci(ctx context.Context, runner Runner, g Golangci) (err error) {
+	dir, err := os.MkdirTemp("", "goharness-probe-")
+	if err != nil {
+		return fmt.Errorf("creating the probe module: %w", err)
+	}
+	defer func() { err = errors.Join(err, os.RemoveAll(dir)) }()
+	files := map[string]string{"go.mod": "module goharness.invalid/probe\n\ngo 1.24\n", "probe.go": probeSource}
+	for name, content := range files {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o600); err != nil {
+			return fmt.Errorf("writing the probe module: %w", err)
+		}
+	}
+	config, err := WriteStrictConfig(dir)
+	if err != nil {
+		return err
+	}
+	_, err = RunGolangci(ctx, runner, g, dir, config, []string{"./..."})
+	return err
 }
 
 func firstLines(s string, n int) string {

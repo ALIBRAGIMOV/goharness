@@ -109,14 +109,14 @@ func TestTwoRunsOfOneCommitAgreeOnEveryFingerprint(t *testing.T) {
 
 	first := fingerprintSet(run(t, f, verify.ModeVerify).Evidence)
 	second := fingerprintSet(run(t, f, verify.ModeVerify).Evidence)
-	for print, rule := range first {
-		if _, ok := second[print]; !ok {
-			t.Fatalf("%s %s is in the first run and not the second", rule, print)
+	for fingerprint, rule := range first {
+		if _, ok := second[fingerprint]; !ok {
+			t.Fatalf("%s %s is in the first run and not the second", rule, fingerprint)
 		}
 	}
-	for print, rule := range second {
-		if _, ok := first[print]; !ok {
-			t.Fatalf("%s %s is in the second run and not the first", rule, print)
+	for fingerprint, rule := range second {
+		if _, ok := first[fingerprint]; !ok {
+			t.Fatalf("%s %s is in the second run and not the first", rule, fingerprint)
 		}
 	}
 }

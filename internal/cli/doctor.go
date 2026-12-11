@@ -52,7 +52,8 @@ func runDoctor(ctx context.Context, args []string, streams Streams) int {
 		healthy = reportToolchainFloor(ctx, out, runner, r) && healthy
 	}
 
-	healthy = reportGolangci(ctx, out, runner, r) && healthy
+	linter, linterOK := reportGolangci(ctx, out, runner, r)
+	healthy = linterOK && reportLinterProbe(ctx, out, runner, linter) && healthy
 	healthy = reportGoFix(ctx, out, runner, *dir) && healthy
 	healthy = reportStaleWorktrees(ctx, out, git, r) && healthy
 	reportPath(out)
@@ -62,6 +63,7 @@ func runDoctor(ctx context.Context, args []string, streams Streams) int {
 	cache, cacheHealthy := reportCache(out)
 	healthy = cacheHealthy && healthy
 	healthy = reportVulnDB(out, cache, time.Now()) && healthy
+	reportRuns(out, cache)
 	reportSkill(out)
 
 	out.linef("")
@@ -282,30 +284,82 @@ func reportPath(out *printer) {
 // verifies it against the checksum shipped in this binary.
 const golangciInstall = "goharness setup"
 
-func reportGolangci(ctx context.Context, out *printer, runner tool.Runner, r repo.Repository) bool {
+func reportGolangci(ctx context.Context, out *printer, runner tool.Runner, r repo.Repository) (tool.Golangci, bool) {
 	g, err := tool.DiscoverGolangci(r.Root)
 	if err != nil {
 		out.linef("%s golangci-lint  %v", mark(false), err)
 		out.linef("      fix: %s", golangciInstall)
-		return false
+		return tool.Golangci{}, false
 	}
 	g, err = g.ResolveVersion(ctx, runner)
 	if err != nil {
 		out.linef("%s golangci-lint  %s: %v", mark(false), g.Path, err)
 		out.linef("      fix: %s", golangciInstall)
-		return false
+		return tool.Golangci{}, false
 	}
 	if !g.MatchesPin() {
 		out.linef("%s golangci-lint  %s reports %s, pinned %s", mark(false), g.Path, g.Version, tool.GolangciLintPin)
 		out.linef("      fix: %s", golangciInstall)
-		return false
+		return tool.Golangci{}, false
 	}
 	out.linef("%s golangci-lint  %s (%s, sha256 %s, via %s)",
 		mark(true), g.Version, g.Path, g.SHA256[:12], g.Source)
 	if g.Note != "" {
 		out.linef("      passed over: %s", g.Note)
 	}
-	return true
+	return g, true
+}
+
+// reportLinterProbe asks the linter to load one package compiled by the
+// toolchain on PATH.
+//
+// A linter that matches its pin and its checksum can still be unable to read
+// what a newer Go compiles, and then every run is INCONCLUSIVE while every
+// other line here says healthy. The only honest check is to run it.
+func reportLinterProbe(ctx context.Context, out *printer, runner tool.Runner, g tool.Golangci) bool {
+	toolchain, err := tool.ResolveGoVersion(ctx, runner, "")
+	if err != nil {
+		toolchain = "the go command on PATH"
+	}
+	err = tool.ProbeGolangci(ctx, runner, g)
+	switch {
+	case err == nil:
+		out.linef("%s linter probe   golangci-lint %s%s reads what %s compiles",
+			mark(true), g.Version, builtWith(g), toolchain)
+		return true
+	case errors.Is(err, tool.ErrExportData):
+		out.linef("%s linter probe   golangci-lint %s%s cannot read what %s compiles; every run would be INCONCLUSIVE",
+			mark(false), g.Version, builtWith(g), toolchain)
+		out.linef("      fix: put a Go release the linter can read first on PATH, or install the goharness release " +
+			"whose pinned linter was built with your Go")
+		return false
+	default:
+		out.linef("%s linter probe   %v", mark(false), err)
+		out.linef("      fix: %s", golangciInstall)
+		return false
+	}
+}
+
+func builtWith(g tool.Golangci) string {
+	if g.BuiltWith == "" {
+		return ""
+	}
+	return " (built with " + g.BuiltWith + ")"
+}
+
+// reportRuns says where the run records are and how many there are, because a
+// command that writes a file on every run owes its user the path.
+func reportRuns(out *printer, cache *toolcache.Cache) {
+	if cache == nil {
+		return
+	}
+	files, err := cache.RunFiles()
+	if err != nil {
+		out.linef("[warn] run records    %v", err)
+		return
+	}
+	out.linef("%s run records    %d in %s; `goharness stats` adds them up, `--no-cache` writes none",
+		mark(true), len(files), cache.RunsDir())
 }
 
 func gitStateLabel(r repo.Repository) string {

@@ -43,7 +43,10 @@ type Engine struct {
 	// EmptyChange says the run had a base revision to diff against and the diff
 	// held nothing, in this module or outside it: there is no change to admit.
 	EmptyChange bool
-	Progress    func(ProgressEvent)
+	// MovedFrom is where the base revision holds this module when that is not
+	// where the working tree holds it; see change.ChangeSet.MovedFrom.
+	MovedFrom string
+	Progress  func(ProgressEvent)
 	// ConfigDigest identifies the project configuration in force, so cached
 	// evidence produced under a different policy is never reused.
 	ConfigDigest string
@@ -444,7 +447,7 @@ func Blocking(e evidence.Evidence) bool {
 		return false
 	}
 	switch e.State {
-	case evidence.StateFixed:
+	case evidence.StateFixed, evidence.StateUnattributed:
 		return false
 	case evidence.StatePreexisting:
 		return policy.IsUngrandfatherable(e.RuleID) && e.Origin.WrittenByChange()
@@ -647,18 +650,11 @@ func prepare(ctx context.Context, version string, opts Options) (runSetup, error
 	if err != nil {
 		return runSetup{}, err
 	}
-	base, origin, err := change.ResolveBase(ctx, git, r, opts.Base)
+	cs, err := resolveChange(ctx, git, r, opts.Base)
 	if err != nil {
 		return runSetup{}, err
 	}
-	cs, err := change.Build(ctx, git, r, base, origin)
-	if err != nil {
-		return runSetup{}, err
-	}
-	if cs.Added, err = change.Hunks(ctx, git, r, base); err != nil {
-		return runSetup{}, err
-	}
-	contract, err := resolveContract(ctx, git, r, base, opts.ContractPath)
+	contract, err := resolveContract(ctx, git, r, cs.Base, opts.ContractPath)
 	if err != nil {
 		return runSetup{}, err
 	}
@@ -679,7 +675,8 @@ func prepare(ctx context.Context, version string, opts Options) (runSetup, error
 		Version: version, Concurrency: opts.Limit, ChangedEntries: cs.Entries,
 		EmptyChange: opts.Mode != ModeAudit && !cs.FullScope &&
 			len(cs.Entries) == 0 && len(cs.OutsideModule) == 0,
-		Progress: opts.Progress, ConfigDigest: configDigest,
+		MovedFrom: cs.MovedFrom,
+		Progress:  opts.Progress, ConfigDigest: configDigest,
 		NoCache: opts.NoCache, Debt: ledger, phase: "head",
 	}
 	// A failure here is not fatal: the checks that need it report it as an
@@ -706,6 +703,27 @@ func prepare(ctx context.Context, version string, opts Options) (runSetup, error
 			GoVersion: engine.GoVersion, Debt: ledger,
 		},
 	}, nil
+}
+
+// resolveChange picks the base revision and assembles the change against it:
+// the files that differ, the lines the change wrote in them, and what the base
+// revision holds of the module.
+func resolveChange(ctx context.Context, git repo.Git, r repo.Repository, explicitBase string) (change.ChangeSet, error) {
+	base, origin, err := change.ResolveBase(ctx, git, r, explicitBase)
+	if err != nil {
+		return change.ChangeSet{}, err
+	}
+	cs, err := change.Build(ctx, git, r, base, origin)
+	if err != nil {
+		return change.ChangeSet{}, err
+	}
+	if cs.Added, err = change.Hunks(ctx, git, r, base); err != nil {
+		return change.ChangeSet{}, err
+	}
+	if err := change.LocateModule(ctx, git, r, &cs); err != nil {
+		return change.ChangeSet{}, err
+	}
+	return cs, nil
 }
 
 // resolveContract merges the contract committed at the base revision with the
@@ -910,7 +928,12 @@ type executeInput struct {
 
 func (e *Engine) execute(ctx context.Context, in executeInput) (_ runOutput, err error) {
 	repositoryWide := in.mode == ModeAudit || in.change.FullScope
-	baseAvailable := in.mode == ModeVerify && in.change.HasBase() && in.repository.HasGit
+	// A module the base holds in another directory has a base, and this run did
+	// not find it: comparing against nothing would call every finding new and
+	// drop the comparisons, so no comparison is attempted and the visibility
+	// check says why the run cannot settle.
+	baseAvailable := in.mode == ModeVerify && in.change.HasBase() && in.repository.HasGit &&
+		in.change.MovedFrom == ""
 
 	headTarget, execution, err := e.buildTarget(ctx, targetInput{
 		root: in.repository.Root, modulePath: in.repository.ModulePath,
@@ -923,35 +946,10 @@ func (e *Engine) execute(ctx context.Context, in executeInput) (_ runOutput, err
 	}
 	defer func() { err = errors.Join(err, headTarget.close()) }()
 
-	risks, err := admission.DetectRisks(ctx, admission.DetectionInput{
-		Tree:         headTarget.tree.FS(),
-		ChangedFiles: in.change.Files, // every file: a migration or a go.mod edit activates a domain by its path
-		ScopeFiles:   headTarget.files,
-		Contract:     in.contract,
-		AllActive:    in.mode == ModeAudit,
-	})
+	plan, err := e.planHead(ctx, in, headTarget, execution, baseAvailable)
 	if err != nil {
 		return runOutput{}, err
 	}
-	plan := admission.BuildPlan(admission.PlanInput{
-		Contract: in.contract, Risks: risks, BaseAvailable: baseAvailable,
-		HasDiff: !in.change.FullScope, RepositoryWide: in.mode == ModeAudit,
-	})
-	headTarget.analyzeOpts = analyzeOptionsFor(risks, in.repository, in.config)
-	headTarget.raceTests = risks.Has(admission.RiskConcurrency)
-	headTarget.leakCheck = risks.Has(admission.RiskConcurrency)
-
-	execution.Checks = headTarget.checksFor(plan.Checks)
-	in.result.Risks = risks
-	in.result.Plan = plan
-	in.result.Execution = execution
-	in.result.GeneratedExempt = slices.Sorted(maps.Keys(headTarget.exemptFiles))
-
-	e.Logger.LogAttrs(ctx, slog.LevelInfo, "plan built",
-		slog.Int("packages", len(execution.Packages)),
-		slog.Int("obligations", len(plan.Obligations)),
-		slog.Int("checks", len(execution.Checks)))
-
 	if in.planOnly {
 		return runOutput{Timings: map[string]time.Duration{}}, nil
 	}
@@ -959,7 +957,7 @@ func (e *Engine) execute(ctx context.Context, in executeInput) (_ runOutput, err
 	if err := headTarget.prepare(ctx); err != nil {
 		return runOutput{}, err
 	}
-	out, err := e.schedule(ctx, execution.Checks)
+	out, err := e.schedule(ctx, in.result.Execution.Checks)
 	if err != nil {
 		return runOutput{}, err
 	}
@@ -986,13 +984,108 @@ func (e *Engine) execute(ctx context.Context, in executeInput) (_ runOutput, err
 	if !repositoryWide {
 		out.Evidence = headTarget.attributeOrigin(in.change, out.Evidence)
 	}
+	if baseAvailable && !in.result.BaseCompared {
+		out = withoutABase(out)
+	}
 	return out, nil
+}
+
+// planHead detects the risks of the change, builds the obligation set they
+// activate, and records both on the head target and on the result.
+func (e *Engine) planHead(
+	ctx context.Context, in executeInput, head *target, execution ExecutionPlan, baseAvailable bool,
+) (admission.VerificationPlan, error) {
+	risks, err := admission.DetectRisks(ctx, admission.DetectionInput{
+		Tree:         head.tree.FS(),
+		ChangedFiles: in.change.Files, // every file: a migration or a go.mod edit activates a domain by its path
+		ScopeFiles:   head.files,
+		Contract:     in.contract,
+		AllActive:    in.mode == ModeAudit,
+	})
+	if err != nil {
+		return admission.VerificationPlan{}, err
+	}
+	plan := admission.BuildPlan(admission.PlanInput{
+		Contract: in.contract, Risks: risks, BaseAvailable: baseAvailable,
+		BaseEmpty: baseAvailable && in.change.NewModule,
+		HasDiff:   !in.change.FullScope, RepositoryWide: in.mode == ModeAudit,
+	})
+	head.analyzeOpts = analyzeOptionsFor(risks, in.repository, in.config)
+	head.raceTests = risks.Has(admission.RiskConcurrency)
+	head.leakCheck = risks.Has(admission.RiskConcurrency)
+
+	execution.Checks = head.checksFor(plan.Checks)
+	in.result.Risks = risks
+	in.result.Plan = plan
+	in.result.Execution = execution
+	in.result.GeneratedExempt = slices.Sorted(maps.Keys(head.exemptFiles))
+
+	e.Logger.LogAttrs(ctx, slog.LevelInfo, "plan built",
+		slog.Int("packages", len(execution.Packages)),
+		slog.Int("obligations", len(plan.Obligations)),
+		slog.Int("checks", len(execution.Checks)))
+	return plan, nil
+}
+
+// withoutABase states the findings of a run whose base revision was due to be
+// judged and could not be.
+//
+// Judging such findings on their own, as in a run that never had a base,
+// makes every row in the reverse-dependency closure a blocker the moment one
+// tool cannot start at the base revision, and rejects a change for debt in
+// files it never opened. A tool that could not run is not a fact about the
+// code. What is still known without a base is what the change wrote: a finding
+// on a line it added cannot predate it, and one the run could not place is the
+// change's as everywhere else. Those stay new and block. The rest are
+// unattributed: they do not block, they are not forgiven, and each claim that
+// holds one stays INCONCLUSIVE until a base says which they were.
+func withoutABase(out runOutput) runOutput {
+	required := 0
+	for i := range out.Evidence {
+		e := &out.Evidence[i]
+		if e.State != evidence.StateUncompared {
+			continue
+		}
+		if e.Origin.WrittenByChange() {
+			e.State = evidence.StateNew
+			continue
+		}
+		e.State = evidence.StateUnattributed
+		if e.Classification == evidence.ClassificationRequired {
+			required++
+		}
+	}
+	if required > 0 {
+		out.Unproducible = append(out.Unproducible, admission.Unproducible{
+			Kind: admission.KindBaseComparison,
+			Reason: fmt.Sprintf("the base revision could not be judged, so %d required finding(s) off the lines "+
+				"this change wrote cannot be told from debt it inherited", required),
+			Remedy: "clear the base-revision failure named in failures[] and run again; " +
+				"a finding on a line the change added is the change's either way",
+		})
+	}
+	return out
+}
+
+// atBase marks failures as the base revision's, so a reader of failures[]
+// can tell a tool that could not judge the base from one that could not judge
+// the change: the two carry the same check ID and call for different repairs.
+func atBase(failures []CheckFailure) []CheckFailure {
+	out := make([]CheckFailure, 0, len(failures))
+	for _, f := range failures {
+		f.Reason = "at the base revision: " + f.Reason
+		out = append(out, f)
+	}
+	return out
 }
 
 func (e *Engine) compareWithBase(
 	ctx context.Context, in executeInput, headTarget *target,
 	plan admission.VerificationPlan, out *runOutput,
 ) (err error) {
+	if in.change.NewModule {
+		return e.compareWithEmptyBase(ctx, in, headTarget, plan, out)
+	}
 	wt, err := repo.AddBaseWorktree(ctx, e.Git, in.repository.Root, in.change.Base)
 	if err != nil {
 		return err
@@ -1039,7 +1132,7 @@ func (e *Engine) compareWithBase(
 		return err
 	}
 	if len(baseRun.Failures) > 0 {
-		out.Failures = append(out.Failures, baseRun.Failures...)
+		out.Failures = append(out.Failures, atBase(baseRun.Failures)...)
 		out.Unproducible = append(out.Unproducible, baseRun.Unproducible...)
 		return nil
 	}
@@ -1047,14 +1140,29 @@ func (e *Engine) compareWithBase(
 	// and comparing the two coordinate systems reports the move itself as a defect.
 	baseEvidence := evidence.Realign(
 		evidence.Finalize(decorate(e.Policy, baseRun.Evidence)), in.change.Renames())
-	cmp := evidence.Compare(baseEvidence, out.Evidence)
+	return e.conclude(ctx, in, plan, comparisonInput{head: headTarget, base: baseTarget, baseEvidence: baseEvidence}, out)
+}
+
+// comparisonInput is the two trees of a comparison and what the base one held.
+type comparisonInput struct {
+	head, base   *target
+	baseEvidence []evidence.Evidence
+}
+
+// conclude states every head finding against the base evidence and then runs
+// the producers that need both trees at once.
+func (e *Engine) conclude(
+	ctx context.Context, in executeInput, plan admission.VerificationPlan,
+	sides comparisonInput, out *runOutput,
+) error {
+	cmp := evidence.Compare(sides.baseEvidence, out.Evidence)
 	merged := slices.Concat(cmp.New, cmp.Preexisting, cmp.Fixed)
 	evidence.SortPresentation(merged)
 	out.Evidence = merged
 	in.result.BaseCompared = true
 
 	e.phase = "comparison"
-	comparator := &comparison{engine: e, head: headTarget, base: baseTarget}
+	comparator := &comparison{engine: e, head: sides.head, base: sides.base}
 	comparisonRun, err := e.schedule(ctx, comparator.checksFor(plan.Checks))
 	if err != nil {
 		return err
@@ -1064,6 +1172,35 @@ func (e *Engine) compareWithBase(
 	in.result.Mutation = comparisonRun.Mutation
 	evidence.SortPresentation(out.Evidence)
 	return nil
+}
+
+// compareWithEmptyBase judges a module the base revision does not hold.
+//
+// The base side is an empty directory rather than a worktree: a worktree of
+// that revision has no directory where the module would be, so every base
+// check would fail on a path instead of answering, and a module nobody had
+// committed yet could not be verified at all. Nothing existed, so nothing is
+// pre-existing and nothing is fixed, and the producers that read a base tree
+// read an empty one.
+func (e *Engine) compareWithEmptyBase(
+	ctx context.Context, in executeInput, headTarget *target,
+	plan admission.VerificationPlan, out *runOutput,
+) (err error) {
+	dir, err := os.MkdirTemp("", "goharness-empty-base-")
+	if err != nil {
+		return fmt.Errorf("creating the empty base tree: %w", err)
+	}
+	defer func() { err = errors.Join(err, os.RemoveAll(dir)) }()
+	tree, err := os.OpenRoot(dir)
+	if err != nil {
+		return fmt.Errorf("opening the empty base tree: %w", err)
+	}
+	base := &target{
+		engine: e, root: dir, tree: tree, modulePath: headTarget.modulePath,
+		contract: headTarget.contract, isBase: true,
+	}
+	defer func() { err = errors.Join(err, base.close()) }()
+	return e.conclude(ctx, in, plan, comparisonInput{head: headTarget, base: base}, out)
 }
 
 // baseTestScope names the test packages the base revision has to run.

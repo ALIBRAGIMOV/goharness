@@ -113,17 +113,17 @@ func functionBodies(ctx context.Context, tree fs.FS, relFiles []string) (map[str
 // by file then byte offset and capped at limit. Each mutant is a complete file
 // with exactly one edit.
 //
-// The cap is spread across the changed files rather than spent on the first of
-// them. Taking the first limit mutants in path order samples the change only
-// when the change is one file: a nineteen-file branch produced sixteen mutants
-// that all came from its alphabetically first package, so the evidence spoke
-// about that package and said nothing at all about the other eighteen.
+// The cap is spread across the changed packages, and inside a package across
+// its files, rather than spent in path order. What the evidence has to say is
+// that each package's tests can notice a defect in what the change wrote
+// there, and sixteen mutants taken from the alphabetically first package say
+// that about one package and nothing about the other eighteen.
 func GenerateMutants(ctx context.Context, tree fs.FS, targets []FunctionTarget, limit int) ([]Mutant, error) {
 	byFile := map[string][]FunctionTarget{}
 	for _, t := range targets {
 		byFile[t.File] = append(byFile[t.File], t)
 	}
-	var perFile [][]Mutant
+	perPackage := map[string][][]Mutant{}
 	total := 0
 	for _, rel := range slices.Sorted(maps.Keys(byFile)) {
 		if err := ctx.Err(); err != nil {
@@ -134,18 +134,41 @@ func GenerateMutants(ctx context.Context, tree fs.FS, targets []FunctionTarget, 
 			return nil, err
 		}
 		if len(fileMutants) > 0 {
-			perFile = append(perFile, fileMutants)
+			dir := path.Dir(rel)
+			perPackage[dir] = append(perPackage[dir], fileMutants)
 			total += len(fileMutants)
 		}
 	}
-	return spreadMutants(perFile, total, limit), nil
+	queues := make([][]Mutant, 0, len(perPackage))
+	for _, dir := range slices.Sorted(maps.Keys(perPackage)) {
+		queues = append(queues, interleave(perPackage[dir]))
+	}
+	return spreadMutants(queues, total, limit), nil
 }
 
-// spreadMutants takes one mutant from each file in turn until the budget is
+// interleave orders one package's mutants so that each of its files is drawn
+// from before any file is drawn from twice.
+func interleave(perFile [][]Mutant) []Mutant {
+	var out []Mutant
+	for round := 0; ; round++ {
+		taken := false
+		for _, file := range perFile {
+			if round < len(file) {
+				out = append(out, file[round])
+				taken = true
+			}
+		}
+		if !taken {
+			return out
+		}
+	}
+}
+
+// spreadMutants takes one mutant from each queue in turn until the budget is
 // spent, then restores the file-and-offset order the caller is promised. The
-// per-file slices arrive in path order and each is already in offset order, so
-// a stable sort on file and line reproduces it exactly.
-func spreadMutants(perFile [][]Mutant, total, limit int) []Mutant {
+// queues arrive in path order and a file's mutants in offset order, so a
+// stable sort on file and line reproduces it exactly.
+func spreadMutants(queues [][]Mutant, total, limit int) []Mutant {
 	if limit <= 0 || total < limit {
 		limit = total
 	}
@@ -155,11 +178,11 @@ func spreadMutants(perFile [][]Mutant, total, limit int) []Mutant {
 	out := make([]Mutant, 0, limit)
 	for round := 0; len(out) < limit; round++ {
 		taken := 0
-		for _, file := range perFile {
-			if round >= len(file) {
+		for _, queue := range queues {
+			if round >= len(queue) {
 				continue
 			}
-			out = append(out, file[round])
+			out = append(out, queue[round])
 			taken++
 			if len(out) == limit {
 				break

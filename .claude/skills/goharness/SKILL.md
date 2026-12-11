@@ -59,6 +59,11 @@ nohup goharness verify --agent --report report.json > /dev/null 2> verify.txt &
 A run that is killed reports nothing. Raise `--timeout` (default 20m) when
 the report's `timing` shows the budget was the problem, and say so.
 
+A detached or wrapped job ends with the wrapper's exit status, not the gate's:
+a shell that prints `exit 0` after a REJECTED run is reporting on itself. The
+verdict is `verdict` and `sufficientForCompletion` in the report file, and
+nothing else.
+
 ## Write to the standard
 
 The gate holds Go to standards the Go community already works by. It grades
@@ -183,7 +188,9 @@ Names, comments, logging, formatting
 
 Tests
 - A test must be able to fail. Compare results, and report
-  `Func(input) = got, want want`, got before want. [GH-TEST-001, GH-MUT-001]
+  `Func(input) = got, want want`, got before want. In a change that spans
+  packages, each package's own tests should notice a defect in what you wrote
+  there. [GH-TEST-001, GH-MUT-001, GH-MUT-002]
 - Prefer `t.Error` and keep going; `t.Fatal` only when the test cannot
   continue. A helper calls `t.Helper()` first.
 - Use the `testing` package. Do not bring an assertion library into a
@@ -222,7 +229,23 @@ holds nothing is INCONCLUSIVE, not admitted.
 Reverse dependencies stay in scope: a package the change never opened can
 reject it when the change broke it, and that row says `untouched`.
 
+A module the base revision does not hold at all is judged whole against an
+empty base: `change.newModule` is true and every finding in it is new. A
+module the change moved to another directory is not new, and the run says so
+instead of comparing nothing.
+
 ## Reading the report
+
+Read this first. It is everything a repair needs, at a fraction of the
+document; open the rest only for a field it does not carry:
+
+```sh
+jq '{verdict, sufficientForCompletion,
+     claims: [.claims[] | select(.state == "FAIL" or .state == "INCONCLUSIVE")
+              | {dimension, state, reason}],
+     unproducible, failures,
+     blocking: [.evidence[] | select(.blocking) | {ruleId, file, line, message, fix}]}' report.json
+```
 
 Work the document in this order and no other.
 
@@ -238,7 +261,11 @@ Work the document in this order and no other.
    - `blocking: true` stops admission. `false` is advisory or pre-existing
      debt and does not have to be fixed for this change.
    - `state`: `new` (this change introduced it), `preexisting` (the base
-     revision had it), `fixed`.
+     revision had it), `fixed`, or `unattributed`: the base revision could not
+     be judged, so nobody knows which of the first two it is. An unattributed
+     row does not block and is not yours to fix; it keeps its claim
+     INCONCLUSIVE until the failure marked `at the base revision` in
+     `failures[]` is cleared.
    - `origin`: how close the row sits to what you wrote: `added-line`,
      `changed-file`, `changed-package`, `untouched`. `new` plus `untouched`
      is a package the change broke without editing; it blocks like anything
@@ -279,6 +306,9 @@ understand.
 | reason in the report                        | what to do                                                |
 |---------------------------------------------|-----------------------------------------------------------|
 | nothing differs between base and worktree   | the gate saw no change; check the base, see above         |
+| the base revision could not be judged       | clear the `at the base revision` failure, then run again  |
+| an acceptance test did not pass             | make it pass; the entry and the test are not yours to cut |
+| the base holds this module elsewhere        | commit the move alone, then verify with `--base`          |
 | golangci-lint not provisioned or wrong hash | `goharness setup` (downloads once; needs the network)     |
 | no vulnerability snapshot                   | `goharness setup`, or `goharness tools update`            |
 | host go below the module's toolchain line   | install the toolchain the module names                    |
@@ -305,6 +335,10 @@ that fixes each problem.
 - **Never weaken tests to pass**: deleting assertions, adding `t.Skip`,
   loosening tolerances or excluding a test file with a build constraint is
   reported (GH-WEAK-001 to GH-WEAK-004) and blocks.
+- **Never unlist a requirement**: an acceptance test the contract names binds
+  until it passes. Deleting the entry, the contract or the test changes
+  nothing: an entry committed at the base revision stays in force, and a
+  missing test is a test that did not pass.
 - **Never hide code**: a `Code generated` header on hand-written code is still
   judged (GH-POLICY-002), and choosing `--base` or `--evidence` to shrink
   what the report shows changes nothing about the verdict.
@@ -325,16 +359,18 @@ person and never by the change that needs it.
 - A task contract may narrow scope from the working tree (`scope:` paths,
   extra `risks:`). Narrowing needs no authority; widening does.
   `goharness help contract` documents the file.
+- A contract may say what done means: `acceptance:` lists tests, each as a
+  package directory and a test name. The task is not complete until every one
+  ran and passed; until then requirements-compliance is INCONCLUSIVE. You may
+  add an entry for a test you wrote, and the report says which entries the
+  change named for itself.
 
 ## Large repositories
 
 - The report is about the change: `--evidence diff` (the default) carries
   every blocking row, every new or fixed row, and every finding on a line you
-  wrote. Read `summary` first, then the blocking rows:
-
-  ```sh
-  jq '.summary, [.evidence[] | select(.blocking)]' report.json
-  ```
+  wrote. The first read above is the same size on a repository of any size;
+  `.summary` has the totals when you need them.
 
 - `--jobs N` bounds parallelism; `--report FILE` keeps stdout free.
 - A vulnerability scan runs only when `go.mod`, `go.sum`, `go.work` or
@@ -351,6 +387,7 @@ goharness explain ID | FP --report F  a rule, or one finding
 goharness fix --rule ID [--dry-run]   the mechanical remediation
 goharness diff OLD.json NEW.json      fixed, introduced, remaining
 goharness doctor                      environment, pins, cache, remedies
+goharness stats                       verdicts, first-pass rate, time so far
 goharness setup                       provision tools and the vuln database
 goharness help contract               the task contract format
 ```

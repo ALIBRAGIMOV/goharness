@@ -152,6 +152,12 @@ func findModule(start string) (moduleFile, error) {
 	}
 }
 
+// ModulePathOf reads the module directive out of the text of a go.mod file,
+// and is empty when the text declares none.
+func ModulePathOf(goMod string) string {
+	return parseGoMod(goMod).path
+}
+
 func parseGoMod(src string) moduleFile {
 	var mod moduleFile
 	for line := range strings.SplitSeq(src, "\n") {

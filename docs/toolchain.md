@@ -28,7 +28,7 @@ holds the pins; where the two disagree, either is a defect.
 | Component | Pin |
 |---|---|
 | Go, on the host | `go1.27.0` or later (`go/version` decides; a release candidate is below its release, and the bare language version is below both) |
-| golangci-lint | `2.13.2`, release archive sha256 per platform from the official checksums file, and the sha256 of the executable inside it |
+| golangci-lint | `2.16.0`, release archive sha256 per platform from the official checksums file, and the sha256 of the executable inside it |
 | `golang.org/x/vuln` | `v1.7.0` exact in `go.mod` |
 | goroutine-leak detection | `runtime/pprof` profile `goroutineleak`, Go 1.27 or later on the host |
 
@@ -67,7 +67,7 @@ it.
 The reason is the threat model. `.tools/` lives inside the repository the
 change under verification can write to, the environment variable is one
 line of shell away, and a program that prints `golangci-lint has version
-2.13.2` and an empty JSON report takes three lines to write. A version
+2.16.0` and an empty JSON report takes three lines to write. A version
 self-report proves nothing; the bytes do. When nothing trustworthy is found,
 the linter's obligations are unproducible and the run is INCONCLUSIVE with
 `goharness setup` as the remedy. The harness never falls back to an
@@ -80,12 +80,19 @@ The sha256 of the binary that produced a verdict is recorded in the report's
 A trusted binary still has to be able to read what the host toolchain
 compiles. golangci-lint type-checks against the export data the go command
 writes, and a Go patch release may change that format: go1.27.4 writes a
-version that golangci-lint 2.13.2, built with go1.27.0, cannot decode, so every
-package it loads fails to import. That is a fault of the pairing, never a fact
-about the code, and the harness reports it as a failure of golangci-lint,
-INCONCLUSIVE, quoting the import it could not decode. Run the gate under the module's `toolchain`
-line; this repository's CI installs exactly that release rather than the
-newest patch of the `go` line.
+version a linter built with go1.27.0 cannot decode, so every package it loads
+fails to import. That is a fault of the pairing, never a fact about the code,
+and the harness reports it as a failure of golangci-lint, INCONCLUSIVE,
+quoting the import it could not decode.
+
+The pin therefore follows Go's patch releases. golangci-lint 2.16.0 is built
+with go1.27.4 and was run against go1.27.0, go1.27.4 and go1.27.5 before it
+was pinned. Version numbers cannot settle the question for the next release,
+so `goharness doctor` asks the linter itself: it lints one small synthetic
+module under the toolchain on PATH and fails, naming both releases, when the
+linter cannot load it. This repository's CI runs that probe under the newest
+Go patch release on every push, and the job turning red is the signal that
+the pin has to move.
 
 ## Subprocess environment
 

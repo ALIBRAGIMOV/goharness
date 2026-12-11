@@ -86,6 +86,7 @@ const (
 	KindDuplicationScan   EvidenceKind = "duplication-scan"
 	KindWorktreeReadOnly  EvidenceKind = "worktree-readonly"
 	KindScopeConformance  EvidenceKind = "scope-conformance"
+	KindAcceptance        EvidenceKind = "acceptance-tests"
 	KindRaceClean         EvidenceKind = "race-clean"
 	KindLeakClean         EvidenceKind = "goroutine-leak-clean"
 	KindPolicyGuard       EvidenceKind = "policy-guard"
@@ -102,6 +103,10 @@ const (
 	KindMaintainDelta     EvidenceKind = "maintainability-delta"
 	KindVulnerabilityScan EvidenceKind = "vulnerability-scan"
 	KindDependencyDelta   EvidenceKind = "dependency-delta"
+	// KindBaseComparison is the base side of the comparison itself. No check is
+	// planned to produce it; it is what a claim is missing when the base revision
+	// could not be judged and the claim holds findings nothing could attribute.
+	KindBaseComparison EvidenceKind = "base-comparison"
 )
 
 // RequiredEvidence is one obligation the plan commits to producing. An

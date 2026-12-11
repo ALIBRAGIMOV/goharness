@@ -81,11 +81,15 @@ func TestScanAcceptsAFileSnapshot(t *testing.T) {
 	for _, f := range findings {
 		if f.OSV == toolcachetest.FixtureOSVID {
 			matched = true
-			if !strings.Contains(f.Message, "fixture vulnerability") {
-				t.Fatalf("finding message lost the database summary: %q", f.Message)
+			if !strings.Contains(f.Summary, "fixture vulnerability") {
+				t.Fatalf("finding lost the database summary: %q", f.Summary)
 			}
-			if f.File == "" || f.Line == 0 {
-				t.Fatalf("finding has no source position: %+v", f)
+			if f.Module != toolcachetest.FixtureModulePath || f.Found != toolcachetest.FixtureVersion {
+				t.Fatalf("finding names %s %s, want %s %s",
+					f.Module, f.Found, toolcachetest.FixtureModulePath, toolcachetest.FixtureVersion)
+			}
+			if len(f.Sites) == 0 || f.Sites[0].File == "" || f.Sites[0].Line == 0 {
+				t.Fatalf("finding names no call site in the scanned module: %+v", f)
 			}
 		}
 	}

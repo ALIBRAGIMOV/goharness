@@ -15,14 +15,14 @@ Commands
                 comparison, and the full claims model
   audit         repository audit: the whole codebase at head, every risk domain
                 active, plus vulnerability scanning and repo-wide race detection
-  fast          developer loop aid over changed packages and their direct
-                dependents; NOT an admission gate
+  fast          developer loop aid over changed packages; NOT an admission gate
   setup         provision the pinned tools and the vulnerability database once
   tools update  refresh the vulnerability database and re-provision moved pins
   fix           apply one rule's mechanical remediation (writes files)
   explain       explain a rule ID, or a finding by fingerprint with --report
   diff          compare two reports: fixed, introduced, remaining, by identity
   doctor        report the environment, tool pins, cache, and stale state
+  stats         what the recorded runs add up to: verdicts, first-pass rate, time
   skill         print the agent skill, or install it for Claude Code and Codex
   help, version this text, "help <command>", "help contract"; the version and pins
 
@@ -36,7 +36,7 @@ Flags for verify, audit and fast
   --timeout DURATION  wall-clock budget (default 20m; audit is unlimited)
   --jobs N            checks to run at once (default: one per CPU)
   --explain-plan      print the obligation set and exit
-  --no-cache          recompute the base snapshot instead of reusing evidence
+  --no-cache          recompute the base snapshot; reuse and record nothing
   --evidence MODE     full, diff, new or top (verify defaults to diff)
   --quiet             reduce output to the verdict line
   --no-color          never colourise (NO_COLOR is honoured too)
@@ -375,16 +375,40 @@ Exit codes: 0 healthy, 2 problems found.
 Examples
   goharness doctor
 `,
+		"stats": `usage: goharness stats [--days N] [--module PATH] [--json] [--clear]
+
+Adds up the run records: every verify, audit and fast run that was not given
+--no-cache leaves one small file under runs/ in the cache, holding the verdict,
+the counts, the rule IDs that blocked and the time, and no file name or
+message. No verification command reads them, so they change no verdict.
+
+A task is the verify runs of one module against one base revision, up to the
+first ADMITTED. The first-pass rate is the share of admitted tasks whose first
+run was admitted, and the blocking findings are counted on a task's first run
+only, so a finding that survives three repair runs is counted once.
+
+  --days N       look back N days (default 30); zero counts every record
+  --module PATH  count only the runs of one module path
+  --json         one JSON document on stdout
+  --clear        delete every run record and exit
+
+Examples
+  goharness stats
+  goharness stats --days 0 --json
+`,
 		"contract": `usage: goharness help contract
 
 A task contract is an optional goharness.task.yaml at the repository root, or
-any file passed with --contract. It declares what a task may do. It can narrow
-scope and record a permission; it can never lower the quality bar.
+any file passed with --contract. It declares what a task may do and what done
+means for it. It can narrow scope, name the tests that have to pass, and record
+a permission; it can never lower the quality bar.
 
   goal: migrate the retry loop off the deprecated helper
   scope:
     - internal/verify/
     - internal/tool/exec.go
+  acceptance:
+    - internal/tool TestRetryStopsAtTheAttemptBound
   risks:
     - concurrency
     - hot-path
@@ -401,6 +425,11 @@ Every key is optional.
   scope            paths the change may touch: an exact file, a glob, or a
                    subtree written with a trailing slash or "...". A changed
                    file outside it is GH-SCOPE-001
+  acceptance       tests that have to run and pass before the task is done,
+                   each written as a package directory and a top-level test
+                   name. One that fails, is skipped or does not exist leaves
+                   requirements-compliance INCONCLUSIVE. An entry committed at
+                   the base revision binds even if the working tree drops it
   risks            domains to activate even where detection would not:
                    concurrency, network, persistence, public-api, tests,
                    hot-path, dependency
@@ -436,7 +465,7 @@ Examples
 func knownCommands() []string {
 	return []string{
 		"verify", "audit", "fast", "setup", "tools", "fix",
-		"explain", "diff", "doctor", "skill", "help", "version",
+		"explain", "diff", "doctor", "stats", "skill", "help", "version",
 	}
 }
 

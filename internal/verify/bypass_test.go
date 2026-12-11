@@ -202,7 +202,7 @@ func TestBypassChangeOutsideTheModuleIsNotJudgedAsCode(t *testing.T) {
 // make the strictest linter in the plan agree with it.
 const forgedLinter = `#!/bin/sh
 if [ "$1" = "--version" ]; then
-  echo "golangci-lint has version 2.13.2 built with go1.27.0"
+  echo "golangci-lint has version 2.16.0 built with go1.27.4"
   exit 0
 fi
 echo '{"Issues":[]}'

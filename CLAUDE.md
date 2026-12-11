@@ -64,7 +64,7 @@ Every integration test in `internal/verify` builds a git repository and runs the
 
 ## Hard pins (never change casually)
 
-- golangci-lint: exactly `2.13.2`, external executable, discovered via `GOHARNESS_GOLANGCI_LINT`, then `.tools/`, then the content-addressed cache, then PATH. Every candidate is verified against a pinned per-platform binary sha256; a locally built one (`go install`) reports the right version, hashes to something else, and is refused. Provision with `goharness setup`. Never import its packages (GPL).
+- golangci-lint: exactly `2.16.0`, external executable, discovered via `GOHARNESS_GOLANGCI_LINT`, then `.tools/`, then the content-addressed cache, then PATH. Every candidate is verified against a pinned per-platform binary sha256; a locally built one (`go install`) reports the right version, hashes to something else, and is refused. Provision with `goharness setup`. Never import its packages (GPL).
 - `golang.org/x/vuln`: exactly `v1.7.0` in go.mod, used in-process. No govulncheck binary, no PATH probe.
 - Goroutine-leak evidence comes from the runtime's own `goroutineleak` profile (Go 1.27), read by a `TestMain` that goharness injects into race runs through a build overlay. Nothing is vendored for it. Never add a TestMain to this repository's packages: it would block the injection and turn the leak obligation INCONCLUSIVE.
 - Uber Go Style Guide: commit `1d60a91aa5e87d443002e23c21903c49489dbde5`, never fetched at runtime.
@@ -97,7 +97,7 @@ Rules that keep it healthy:
 - Evidence fingerprints exclude line numbers and any volatile data. Nothing time-based or random may enter the deterministic report portion.
 - Checks return values; the coordinator owns all aggregation. No shared mutable state across check goroutines. Concurrency is errgroup plus a weighted semaphore bounded by GOMAXPROCS.
 - Interfaces exist only at the two test seams: process execution (`tool.Runner`) and git (`repo.Git`). Do not introduce speculative interfaces.
-- Verification commands are read-only: no network, no installs, no worktree writes. The single exception is derived base evidence under `derived/` in the cache, keyed by content and disabled by `--no-cache`; tool payloads, the vulnerability database and the skill copies remain the exclusive business of `setup`, `tools update` and `skill install`, and every download is checksum-verified before trust.
+- Verification commands are read-only: no network, no installs, no worktree writes. Two things are written, both in the cache and both disabled by `--no-cache`: derived base evidence under `derived/`, keyed by content, and one record per finished run under `runs/`, which holds counts and no code and which no verification command reads; tool payloads, the vulnerability database and the skill copies remain the exclusive business of `setup`, `tools update` and `skill install`, and every download is checksum-verified before trust.
 - Every read inside a tree goes through the `os.Root` the target holds; a path that escapes it is an error, never a file. JSON is `encoding/json/v2` only: `jsontext` decoders for streams, `Deterministic` plus `Multiline` for documents.
 - Subprocesses run with a sanitised environment: no `GOFLAGS`, no `GOHARNESS_*`, `GOTOOLCHAIN=local`. Anything a real repository needs for module resolution (`GOPRIVATE`, `GOPROXY`, `GOMODCACHE`) is passed through untouched.
 

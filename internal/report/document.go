@@ -132,12 +132,15 @@ func (s Scope) Keeps(e evidence.Evidence) bool {
 // the verdict itself used; New, Preexisting and Fixed partition it on the base
 // comparison, and are all zero when there was none.
 type Summary struct {
-	Total         int            `json:"total"`
-	Blocking      int            `json:"blocking"`
-	Advisory      int            `json:"advisory"`
-	New           int            `json:"new"`
-	Preexisting   int            `json:"preexisting"`
-	Fixed         int            `json:"fixed"`
+	Total       int `json:"total"`
+	Blocking    int `json:"blocking"`
+	Advisory    int `json:"advisory"`
+	New         int `json:"new"`
+	Preexisting int `json:"preexisting"`
+	Fixed       int `json:"fixed"`
+	// Unattributed counts the findings a failed base comparison left without a
+	// state; it is zero in every run whose base was judged.
+	Unattributed  int            `json:"unattributed"`
 	ByConsequence map[string]int `json:"byConsequence"`
 	ByRule        map[string]int `json:"byRule"`
 	ByDimension   map[string]int `json:"byDimension"`
@@ -290,14 +293,24 @@ type Module struct {
 // records whether its grants came from the base revision; IgnoredGrants names
 // the permissions the working tree asked for and did not receive.
 type Contract struct {
-	Source          string   `json:"source"`
-	Goal            string   `json:"goal,omitempty"`
-	DeclaredScope   []string `json:"declaredScope"`
-	DeclaredRisks   []string `json:"declaredRisks"`
-	AllowAPIBreak   bool     `json:"allowApiBreak"`
-	AllowPolicyEdit bool     `json:"allowPolicyEdit"`
-	Authenticated   bool     `json:"authenticated"`
-	IgnoredGrants   []string `json:"ignoredGrants"`
+	Source        string   `json:"source"`
+	Goal          string   `json:"goal,omitempty"`
+	DeclaredScope []string `json:"declaredScope"`
+	DeclaredRisks []string `json:"declaredRisks"`
+	// Acceptance is the tests the contract says have to pass. Committed tells a
+	// test the base revision already named from one the change named for itself.
+	Acceptance      []Acceptance `json:"acceptance"`
+	AllowAPIBreak   bool         `json:"allowApiBreak"`
+	AllowPolicyEdit bool         `json:"allowPolicyEdit"`
+	Authenticated   bool         `json:"authenticated"`
+	IgnoredGrants   []string     `json:"ignoredGrants"`
+}
+
+// Acceptance is one acceptance test of the contract.
+type Acceptance struct {
+	Package   string `json:"package"`
+	Test      string `json:"test"`
+	Committed bool   `json:"committed"`
 }
 
 // Risks records which risk domains were active and why.
@@ -322,6 +335,12 @@ type ChangeInfo struct {
 	// does not. In a monorepo their absence from Files is a decision, and a
 	// reader cannot audit a decision that leaves no trace.
 	OutsideModule []string `json:"outsideModule"`
+	// NewModule says the base revision holds nothing of this module, so the
+	// comparison ran against an empty base and every finding is new.
+	NewModule bool `json:"newModule"`
+	// MovedFrom is the directory the base revision holds this module in when it
+	// is not this one; a run that reports it compared nothing.
+	MovedFrom string `json:"movedFrom,omitempty"`
 }
 
 // PlanInfo records the obligations and the checks that discharge them.
@@ -471,6 +490,8 @@ func buildSummary(findings []Finding) Summary {
 			s.Preexisting++
 		case evidence.StateFixed:
 			s.Fixed++
+		case evidence.StateUnattributed:
+			s.Unattributed++
 		case evidence.StateUncompared:
 		}
 		s.ByRule[f.RuleID]++
@@ -563,11 +584,16 @@ func buildContract(c admission.TaskContract) Contract {
 	for _, domain := range c.DeclaredRisks {
 		risks = append(risks, string(domain))
 	}
+	acceptance := make([]Acceptance, 0, len(c.Acceptance))
+	for _, test := range c.Acceptance {
+		acceptance = append(acceptance, Acceptance{Package: test.Package, Test: test.Test, Committed: test.Committed})
+	}
 	return Contract{
 		Source:          string(c.Source),
 		Goal:            c.Goal,
 		DeclaredScope:   nonNil(c.DeclaredScope),
 		DeclaredRisks:   risks,
+		Acceptance:      acceptance,
 		AllowAPIBreak:   c.AllowAPIBreak,
 		AllowPolicyEdit: c.AllowPolicyEdit,
 		Authenticated:   c.Authenticated,
@@ -608,6 +634,8 @@ func buildChange(r verify.Result) ChangeInfo {
 		FullScope:     r.Change.FullScope,
 		Files:         nonNil(r.Change.Files),
 		OutsideModule: nonNil(r.Change.OutsideModule),
+		NewModule:     r.Change.NewModule,
+		MovedFrom:     r.Change.MovedFrom,
 	}
 }
 
@@ -744,9 +772,24 @@ func EvidenceCounts(items []evidence.Evidence) (newFindings, preexisting, fixed,
 			advisory++
 		case e.State == evidence.StatePreexisting:
 			preexisting++
+		case e.State == evidence.StateUnattributed:
+			// Neither new nor debt until a base says which; UnattributedCount
+			// reports them.
 		default:
 			newFindings++
 		}
 	}
 	return newFindings, preexisting, fixed, advisory
+}
+
+// UnattributedCount is how many required findings a failed base comparison
+// left without a state.
+func UnattributedCount(items []evidence.Evidence) int {
+	n := 0
+	for _, e := range items {
+		if e.State == evidence.StateUnattributed && e.Classification == evidence.ClassificationRequired {
+			n++
+		}
+	}
+	return n
 }

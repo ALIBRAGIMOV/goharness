@@ -111,14 +111,20 @@ func TestAuditReportsVulnerabilitiesFromTheSnapshot(t *testing.T) {
 	if claim.State != admission.ClaimFail {
 		t.Fatalf("security claim = %s (%s), want FAIL", claim.State, claim.Reason)
 	}
-	var named bool
+	var named int
 	for _, e := range result.Evidence {
-		if e.RuleID == policy.RuleGovulncheck && strings.Contains(e.Message, toolcachetest.FixtureOSVID) {
-			named = true
+		if e.RuleID != policy.RuleGovulncheck || !strings.Contains(e.Message, toolcachetest.FixtureOSVID) {
+			continue
+		}
+		named++
+		if e.File != "go.mod" || e.Line == 0 {
+			t.Errorf("%s sits at %s:%d, want the go.mod line that requires the vulnerable module",
+				toolcachetest.FixtureOSVID, e.File, e.Line)
 		}
 	}
-	if !named {
-		t.Fatalf("no finding names %s: %v", toolcachetest.FixtureOSVID, ruleIDs(result.Evidence))
+	if named != 1 {
+		t.Fatalf("%d finding(s) name %s, want one per vulnerability: %v",
+			named, toolcachetest.FixtureOSVID, ruleIDs(result.Evidence))
 	}
 	if result.VulnDB == nil {
 		t.Fatal("the result does not record which snapshot produced the evidence")

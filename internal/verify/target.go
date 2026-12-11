@@ -99,6 +99,7 @@ func (t *target) checksFor(planned []admission.PlannedCheck) []Check {
 		admission.ProducerMetrics:     t.runMetrics,
 		admission.ProducerClone:       t.runClone,
 		admission.ProducerScope:       t.runScope,
+		admission.ProducerAcceptance:  t.runAcceptance,
 		admission.ProducerPolicyGuard: t.runPolicyGuard,
 		admission.ProducerVisibility:  t.runVisibility,
 		admission.ProducerMigration:   t.runMigration,
@@ -612,6 +613,14 @@ func (t *target) runVisibility(_ context.Context) (checkResult, error) {
 			Remedy: "if the work is already committed, name the revision before it with --base; " +
 				"the default base is the merge-base with the default branch, or HEAD when the " +
 				"working tree carries uncommitted work",
+		}}}, nil
+	}
+	if from := t.engine.MovedFrom; from != "" {
+		return checkResult{unproducible: []admission.Unproducible{{
+			Kind: admission.KindChangeVisible,
+			Reason: "the base revision holds this module in " + from + ", so the change moved it; " +
+				"judged from here it would read as a new module with nothing to compare against",
+			Remedy: "commit the move on its own, then verify the change against that commit with --base",
 		}}}, nil
 	}
 	unexamined, faults := t.graph.Unexamined(t.engine.ChangedEntries)
@@ -1294,10 +1303,14 @@ func (t *target) runVulnScan(ctx context.Context) (checkResult, error) {
 	}
 	t.vulnDB = &manifest
 
+	goMod, err := t.tree.ReadFile(moduleFile)
+	if err != nil {
+		return checkResult{}, fmt.Errorf("reading %s to place the vulnerabilities: %w", moduleFile, err)
+	}
+	anchors := readVulnAnchors(string(goMod))
 	out := make([]evidence.Evidence, 0, len(findings))
 	for _, f := range findings {
-		out = append(out, t.newEvidence(policy.RuleGovulncheck, "golang.org/x/vuln",
-			tool.XVulnVersion(), evidence.SeverityError, f.File, f.Line, 0, f.Package, f.Message))
+		out = append(out, t.vulnEvidence(f, anchors))
 	}
 	return checkResult{evidence: out}, nil
 }

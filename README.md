@@ -1,5 +1,7 @@
 # goharness
 
+[![verify](https://github.com/ALIBRAGIMOV/goharness/actions/workflows/verify.yml/badge.svg)](https://github.com/ALIBRAGIMOV/goharness/actions/workflows/verify.yml)
+
 **A deterministic admission gate for Go. A change gets in only when every
 quality claim has evidence.**
 
@@ -66,7 +68,40 @@ goharness verify    # the admission gate for the change in your working tree
 ```
 
 Zero configuration gives you the full strict policy. Requires Go 1.27 or
-later on the machine; the repository under test may declare any Go version.
+later on the machine, checked on go1.27.0 through go1.27.5; the repository
+under test may declare any Go version. `goharness doctor` says in one line
+whether the pinned linter can read what your Go compiles.
+
+## See it in a minute
+
+`sh docs/demo/demo.sh` builds a throwaway repository, makes the kind of
+change an agent makes under pressure, and runs the gate on it twice. The
+change adds a function that drops an error and "simplifies" an existing
+test. Build, vet and tests are green:
+
+```console
+== go build, go vet and go test are green
+ok  	example.com/ledger/ledger	0.312s
+
+== the gate is not
+REJECTED  failing claims: reliability, test-effectiveness
+
+reliability:
+  BLOCK  GCL-errcheck ledger/ledger.go:47:9 [new, added-line]
+      Error return value of `l.Debit` is not checked
+
+test-effectiveness:
+  BLOCK  GH-WEAK-001 ledger/ledger_test.go:9:0 [changed-file]
+      test TestDebit dropped from 5 observable failure(s) to 2
+
+== the gate again
+ADMITTED  every applicable quality claim has sufficient evidence
+mutation: 1 mutant(s) over 1 changed function(s) in 1 package(s); 1 ran, 1 killed, 0 survived; a test noticed one in 1 package(s)
+```
+
+That output is from a run of the script, shortened to the lines that differ.
+
+![A change that passes its tests is rejected, then admitted after the repair](docs/demo/demo.gif)
 
 ## Why it exists
 
@@ -131,7 +166,9 @@ run.
 The base is the merge-base with the default branch. On the default branch
 itself it is `HEAD` while you have uncommitted work, and the parent commit
 once everything is committed; `--base REV` names it explicitly, and the
-report records which applied.
+report records which applied. A module the base revision does not hold yet,
+because the change created it or nobody has committed it, is judged whole
+against an empty base, and everything in it is new.
 
 ## What it runs
 
@@ -139,7 +176,7 @@ report records which applied.
   `go test`, the race detector, `gofmt`, `goimports`, `go mod tidy -diff`,
   and the `go fix` analyzer suite, which reports a finding only when the
   toolchain produced the exact edit that closes it.
-- **golangci-lint at an exact pin (2.13.2)** with an embedded strict
+- **golangci-lint at an exact pin (2.16.0)** with an embedded strict
   configuration. Your `.golangci.yml` is not read. Every candidate binary is
   verified against a pinned sha256; a locally built one is refused.
 - **Goroutine-leak evidence with zero setup.** When a change touches
@@ -149,17 +186,23 @@ report records which applied.
   something that can never wake it is a leak, named by the site that started
   it. Nothing is vendored, nothing is installed.
 - **Mutation evidence.** goharness mutates the functions you changed in an
-  overlay and checks that a test notices. Tests that execute code without
-  observing it fail the gate. A change with nothing to mutate is discharged
-  with the count that says so, never left INCONCLUSIVE with no remedy.
+  overlay and checks that a test notices. It is a bounded probe and says so:
+  at most sixteen mutants, spread across the changed packages, and one kill
+  discharges the obligation. The report states how many ran and in how many
+  packages a test noticed one, and names a package whose own tests noticed
+  nothing. Tests that execute code without observing it fail the gate. A
+  change with nothing to mutate is discharged with the count that says so,
+  never left INCONCLUSIVE with no remedy.
 - **Benchmark evidence** in the packages you edited, at base and head,
   interleaved so the machine's load cannot masquerade as a regression. A
   benchmark that fails at both revisions is skipped and reported; one your
   change broke makes the claim unmeasurable and says which.
 - **Offline vulnerability scanning** with the embedded `golang.org/x/vuln`
-  against a local database snapshot, with call-graph reachability. `audit`
-  scans every time; `verify` scans when `go.mod`, `go.sum`, `go.work` or
-  `vendor/modules.txt` changed, at base as well as head.
+  against a local database snapshot, with call-graph reachability. One
+  finding per vulnerability, on the `go.mod` line that decides the vulnerable
+  version, with the release that fixes it. `audit` scans every time; `verify`
+  scans when `go.mod`, `go.sum`, `go.work` or `vendor/modules.txt` changed,
+  at base as well as head.
 - **Native analyzers nothing else provides:** the suppression ban across
   every dialect, comment hygiene, test-effectiveness and test-weakening
   checks (assertions removed, skips added, tolerances widened, a test file
@@ -248,7 +291,11 @@ A gate that rejects changes for things they did not cause gets switched off:
 - a `TestMain` in a package you never opened is a gap in the repository's
   coverage, reported as such, not a task for your change;
 - on the default branch, the last commit is somebody else's work, not
-  yours: uncommitted work is judged against `HEAD`.
+  yours: uncommitted work is judged against `HEAD`;
+- when a tool cannot judge the base revision, only what sits on the lines
+  you added can block. Everything else is `unattributed`: it is not blamed
+  on you and not forgiven, and the verdict is `INCONCLUSIVE` until the base
+  can be judged, never a rejection for debt in files you did not open.
 
 ## In CI
 
@@ -283,7 +330,17 @@ edited is one line with a count per file; `--evidence full` has the rest.
 **Does it send my code anywhere?**
 No. Verification never touches the network and never writes in your
 worktree. `setup`, `tools update` and `skill install` are the only commands
-that write outside the repository, and every download is checksum verified.
+that reach the network, and every download is checksum verified. Each run
+leaves one small record in the local cache (the verdict, the counts, the rule
+IDs that blocked, the time; no file name, no message) so that
+`goharness stats` can say how the gate has been going. `--no-cache` writes
+none, and `goharness stats --clear` deletes them.
+
+**Does it check that the change does what was asked?**
+Only where you say what that is. By default the gate judges whether a change
+is safe to admit, not whether it is the right change. Name the tests that
+define done under `acceptance:` in `goharness.task.yaml`, and the task is not
+complete until each of them has run and passed.
 
 **Is it deterministic?**
 Two runs over one tree produce byte-identical reports, and CI asserts it on
@@ -300,8 +357,9 @@ violations in its own code.
   expiring exceptions with an owner and a reason. Mandatory rules cannot be
   disabled or excepted.
 - `goharness.task.yaml`, or `--contract FILE`: the task goal, its allowed
-  scope, declared risks, benchmark budgets, and the two grants a person can
-  commit ahead of a change. Run `goharness help contract`.
+  scope, the acceptance tests that say it is done, declared risks, benchmark
+  budgets, and the two grants a person can commit ahead of a change. Run
+  `goharness help contract`.
 - `goharness.debt.yaml`: the acknowledged-debt ledger `goharness audit
   --baseline` records, a ratchet for legacy repositories.
 

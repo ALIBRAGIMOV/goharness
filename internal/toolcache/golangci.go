@@ -53,11 +53,11 @@ type ArchiveSpec struct {
 // these is never extracted.
 func golangciArchiveSums() map[string]string {
 	return map[string]string{
-		"darwin-arm64":  "f4bf83f0b64f055c42b28fc9a38861839f69c096e61c788e72dfaae412011789",
-		"darwin-amd64":  "8a13aaf9cbbb1dee52824e862cf0d0720e5bb97c1f4260d1e51623a09492b57b",
-		"linux-amd64":   "2277d43b98ec0054280f2ac26b53268bae97682444678a59a657dd565da021d6",
-		"linux-arm64":   "a2a4e0065aa41be71f7c5ac90f271b61751331e5d04314e62afe4027855f0893",
-		"windows-amd64": "4735fdc8e84a0cfb7a15a1c364a650942f88215e0d36c674ebc4024f7b554524",
+		"darwin-arm64":  "8f3104e0d219eab74e020263cc3b7a19f5b8868bbf4778ccce2eaaa86bfe5bcf",
+		"darwin-amd64":  "7710ab59de86192b35ec8426689c2f872a76ee4bd9bb32d1b5250a46bcdbe073",
+		"linux-amd64":   "9bb2f6f4a1d527a30f4dbf185efcb6435e86578f3bef62eb0a476467ca15e758",
+		"linux-arm64":   "528fd13315d32c624407cbd1f8e0193cbb469c3911ff5c998fbc5a40091e1066",
+		"windows-amd64": "56481aba18cd0c47d93598c85e369090375e83c0ee1da0b4e08f381d6cec8219",
 	}
 }
 
@@ -68,11 +68,11 @@ func golangciArchiveSums() map[string]string {
 // version number proves nothing about what it will report.
 func golangciBinarySums() map[string]string {
 	return map[string]string{
-		"darwin-arm64":  "78ffa18bf2d9ffbde06ae76d1a266c0f83d354990bcf9028cb22111dcc3f443e",
-		"darwin-amd64":  "f7098c0e8abaaa821d5aa2789d0e5fc06a6a95fd7eef690849d822c9883b6021",
-		"linux-amd64":   "97aa6134a250a0f964d112a5e6c01c80f87e4b0512872ebe0845834b5a03b76b",
-		"linux-arm64":   "85cc0601d07afb7474837d615ae2efe0c1715d1010a0fedf86a4a6fd4630dfe0",
-		"windows-amd64": "6fabccdca5e1f938534194437b114bcd6eedc0a9e58b04994df57c893c565e66",
+		"darwin-arm64":  "aba30098b60b72d4ea7d4567e9116eefb2d4691b85cb5ecd275d13bb37063de9",
+		"darwin-amd64":  "a913f0569ee059a3addc892b8fb13761f4dc32dbad144495e6754548dad7399b",
+		"linux-amd64":   "604edcaed6c6bcd19557b8d438852be9193526e82aec13bcc27307db7f101aaa",
+		"linux-arm64":   "9200b1d90cbad0d253cb16afb5496e531e6fcbfc22cc32c107d99a6e1142f14d",
+		"windows-amd64": "bb253754dba95383312641b3afae5cde1f9003a7d36e1a9cc4bb0f9a62033b2c",
 	}
 }
 

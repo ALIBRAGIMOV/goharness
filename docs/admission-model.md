@@ -45,8 +45,26 @@ one a person takes anyway: commit the contract in a revision that precedes
 the change it authorises.
 
 With a declared scope, files changed outside it fail the
-requirements-compliance claim (`GH-SCOPE-001`). Without a contract that
-claim is NOT_APPLICABLE.
+requirements-compliance claim (`GH-SCOPE-001`).
+
+A contract may also say what done means. `acceptance` lists tests, each a
+package directory and a top-level test name, and the `acceptance-tests`
+obligation is discharged only when every one of them ran in this run and
+passed. One that fails, is skipped, does not exist in the build or does not
+compile leaves the obligation unproducible and requirements-compliance
+INCONCLUSIVE. It is missing evidence and not a finding, for two reasons. An
+unfinished task is not a defect in the code. And a requirement is usually
+written down before the work starts, as a test that fails at the base
+revision; as a finding, that failure would be pre-existing debt and would not
+block. Naming a test is a declaration, so it binds from either copy of the
+contract, and an entry the base revision committed stays in force when the
+working tree rewrites the list or deletes the file. The report marks each
+entry `committed` or not, which tells a requirement somebody set from one the
+change set for itself.
+
+Without a scope or an acceptance test the claim is NOT_APPLICABLE: the gate
+then says whether a change is safe to admit and nothing about whether it is
+the change that was asked for.
 
 ### QualityClaim
 
@@ -146,7 +164,13 @@ claims that own them.
   `allowApiBreak`;
 - dependency changes require vulnerability-scan evidence in `verify` as well
   as in `audit`, at base and at head, and produce `GH-DEP-001`, advisory, for
-  every direct requirement head's `go.mod` carries that base's did not.
+  every direct requirement head's `go.mod` carries that base's did not. A
+  vulnerability is one finding per vulnerability and module, placed on the
+  `go.mod` line that selects the vulnerable version (the `toolchain` line for
+  the standard library) and named without the call sites that reach it. The
+  message carries their count, the first of them, and the first fixed
+  release; where a module release fixes it, `fix.command` is the `go get`
+  that reaches it.
 
 If a producer cannot run or cannot find a measurable subject, the owning
 claim is INCONCLUSIVE. Missing evidence is never downgraded to PASS.
@@ -172,22 +196,33 @@ temporary files applied with `go test -overlay`.
 Mutants are generated deterministically, ordered by file and offset: flipped
 relational operators, negated conditions, swapped boolean literals, `return
 err` replaced with `return nil`. The budget is at most sixteen mutants per
-run, spread across the changed files one at a time so that a nineteen-file
-change is sampled as a change rather than as its alphabetically first file,
-sixty seconds per mutant and five minutes in total, with tests run only in
-the mutated package and its direct importers.
+run, spread across the changed packages first and across each package's files
+second, so that a change of nineteen packages is sampled as nineteen packages
+rather than as its alphabetically first one, sixty seconds per mutant and
+five minutes in total, with tests run only in the mutated package and its
+direct importers.
 
-Mutants go to the tests nearest them first. One kill answers the obligation,
-so the near pass stops at the first kill, and the wider search over
-importers runs only when nothing near any mutant noticed it. A mutant whose
-wider search runs out of time is dropped rather than reported as a survivor.
+Mutants go to the tests nearest them first, and a package is left alone once
+one of its mutants has been killed. One kill answers the obligation, but
+ending the whole pass there would admit a wide change on one mutant in its
+first package. The pass carries on into the other changed packages, so
+`coverage.mutation` states in how many of them a test was seen to notice a
+defect (`packages`, `packagesNoticed`); a single-package change still costs
+one test run. After the first kill a package whose mutant
+ran out of time is left alone as well. The wider search over importers runs
+only when nothing near any mutant noticed it, and a mutant whose wider search
+runs out of time is dropped rather than reported as a survivor.
 
 Outcomes: a killed mutant is the signal that tests observe the change;
 mutants surviving both passes fail test-effectiveness (`GH-MUT-001`); a
 budget exhausted before any mutant ran, no tests covering the mutated
 packages, or every survivor unconfirmed is INCONCLUSIVE with the reason
 naming which. A mutant that did not build is neither a kill nor a survivor,
-and a change where no mutant compiled is INCONCLUSIVE.
+and a change where no mutant compiled is INCONCLUSIVE. Where a kill in one
+package admitted the change, a mutant that survived the tests of its own
+package, in a package where no mutant was killed, is reported as
+`GH-MUT-002`, advisory and experimental: only that package's own tests were
+tried, and the finding says so.
 
 A change that edits no function body, or whose functions offer the operators
 nothing to damage, has nothing a test could fail to notice: the obligation is
@@ -299,6 +334,43 @@ clone the commit before HEAD is somebody else's work, and judging it as part
 of the working tree blamed a change for debt it never wrote. The report
 records which rule applied under `change.baseOrigin`.
 
+### A module the base revision does not hold
+
+A module that was created by the change, or sits in a directory nobody has
+committed yet, has no go.mod at its path in the base revision. It is judged
+against an empty base: no base worktree is built, nothing is pre-existing or
+fixed, every finding is new, and `change.newModule` is true. The obligations
+that measure a difference from what the base held (the API it exported, the
+tests it ran, the benchmarks it measured, the functions it had) have no
+subject and are not planned; mutation and the dependency delta still are.
+
+A module the base revision holds in another directory is not new. Judged as
+new it would lose every comparison against the code it was, so no comparison
+is attempted: `change.movedFrom` names the base directory, `change-visible`
+is unproducible, and the verdict is INCONCLUSIVE with the remedy of
+committing the move on its own and verifying the change against that commit.
+
+### A base that could not be judged
+
+When a base comparison is due and a check fails at the base revision, the
+comparison does not happen, and the findings at head have no state. Judging
+them on their own, as in a run that never had a base, turns every finding in
+the reverse-dependency closure into a blocker the moment one tool cannot
+start at the base revision, and rejects a change for rows in files it never
+opened.
+
+What is known without a base is what the change wrote. A finding on a line
+the change added cannot predate it, and one the run could not place is the
+change's as everywhere else: both are `new` and block. Every other finding is
+`unattributed`. An unattributed finding does not block and is not forgiven; a
+required one adds `base-comparison` to its claim's missing evidence, so the
+claim is INCONCLUSIVE, and `summary.unattributed` counts them. The failure
+itself is listed in `failures[]` with a reason that begins `at the base
+revision:`, because the same check ID at head calls for a different repair. A
+run in this state is never ADMITTED: the comparison that did not happen
+leaves its own obligations unproduced, and `maintainability-delta` is planned
+whenever a base exists.
+
 ### Narrowing the directory-local checks
 
 A package directory whose judged files are byte-identical at base and head
@@ -365,7 +437,7 @@ names the remedy and anything unrecognised is `domain-write`, a lost write
 nothing observes.
 
 **`summary`.** Counts over the whole final evidence set: `total`,
-`blocking`, `advisory`, `new`, `preexisting`, `fixed`, the maps
+`blocking`, `advisory`, `new`, `preexisting`, `fixed`, `unattributed`, the maps
 `byConsequence`, `byRule`, `byDimension`, `byRemedyClass`, `byFile`, and
 `debtInChangedFiles`, the pre-existing advisory findings per edited file on
 lines the change did not write.
@@ -373,12 +445,14 @@ lines the change did not write.
 **`coverage`.** What the verdict rests on: the packages and files judged,
 the generated files exempted, the test packages, `leakInjectionBlocked`,
 `localScanNarrowed` with the directories examined, `baseTestPackages`, and
-`mutation` with the targets, mutants, runs, kills, survivors, unbuilt and
-timed-out counts. A verdict whose scope is invisible is not auditable.
+`mutation` with the targets, mutants, packages offered a mutant, packages
+where a test noticed one, runs, kills, survivors, unbuilt and timed-out
+counts. A verdict whose scope is invisible is not auditable.
 
 **Two axes on every finding.** `state` says whether the base revision
-already carried it: `new`, `preexisting`, `fixed`, or empty where no
-comparison happened. `origin` says how close it sits to the code the change
+already carried it: `new`, `preexisting`, `fixed`, `unattributed` where a
+comparison was due and the base could not be judged, or empty where no
+comparison was due. `origin` says how close it sits to the code the change
 wrote:
 
 | origin | meaning |
@@ -393,8 +467,8 @@ The axes are orthogonal. `new` plus `untouched` is a package the change
 broke without editing, and it blocks. `preexisting` plus `changed-file` is
 debt in a file the author is in, counted and not shown. A finding with no
 file is placed by its package's directory. A finding the run cannot place
-stays unattributed, and everything downstream treats unattributed as the
-change's. `origin` never enters a fingerprint. A repository-wide run places
+stays unplaced, and everything downstream treats unplaced as the change's.
+`origin` never enters a fingerprint. A repository-wide run places
 nothing: an audit answers for the repository, and its origins are empty.
 
 **Rendered views.** `--evidence` selects the rows `evidence[]` carries and
@@ -403,7 +477,7 @@ nothing: an audit answers for the repository, and its origins are empty.
 | mode | carries |
 |---|---|
 | `full` | every finding the run produced |
-| `diff` | everything blocking, everything `new` or `fixed`, everything on an added line, and anything unattributed |
+| `diff` | everything blocking, everything `new` or `fixed`, everything on an added line, and anything unplaced |
 | `new` | everything blocking, plus `new` and `fixed` |
 | `top` | `full`, cut to `--evidence-limit` (default 100) in consequence order |
 
@@ -419,9 +493,11 @@ addressable through `goharness explain FINGERPRINT --report FILE`.
                             || state == uncompared
                             || (state == preexisting
                                 && ungrandfatherable
-                                && origin is added-line or unattributed))
+                                && origin is added-line or unplaced))
 
-A required finding blocks unless the base revision already carried it. The
+A required finding blocks unless the base revision already carried it, or
+nobody could say whether it did: an `unattributed` finding never blocks and
+keeps its claim INCONCLUSIVE instead. The
 ungrandfatherable core, the four suppression rules, the two policy guards
 and `GH-COMMENT-001`, blocks on a pre-existing finding too, but only on a
 line the change wrote. A suppression the change adds is new and blocks
@@ -565,6 +641,16 @@ decision-relevant exists solely in a log.
   note and the debt line, then findings grouped by claim, then the smallest
   set of actions that would flip each failing claim.
 - `doctor` prints a check table with an exact remediation per failure, and
-  exits 2 when it found one.
+  exits 2 when it found one. One of its checks is a probe: it lints a small
+  synthetic module with the pinned linter under the toolchain on PATH,
+  because a linter that matches its pin can still be unable to read what a
+  newer Go compiles, and then every run is INCONCLUSIVE.
+- `stats` adds up the run records: runs by verdict and mode; tasks, where a
+  task is the verify runs of one module against one base revision up to the
+  first ADMITTED; how many tasks were admitted and how many on the first
+  run; the median number of runs and the median time; and the blocking
+  findings of each task's first run by rule and consequence, counted once
+  however many runs the repair took. A record holds counts, rule IDs, the two
+  revisions, the toolchain and the time, and no file name or message.
 - `--json` is available on every verifying command and is schema-stable;
   timing lives in a dedicated block excluded from determinism comparisons.

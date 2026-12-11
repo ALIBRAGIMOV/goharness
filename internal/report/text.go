@@ -123,6 +123,7 @@ func writeHeader(b *strings.Builder, p Palette, version string, r verify.Result)
 		fmt.Fprintf(b, " (%s)", r.Contract.Goal)
 	}
 	b.WriteString("\n")
+	writeAcceptance(b, r.Contract.Acceptance)
 	if grants := r.Contract.IgnoredGrants; len(grants) > 0 {
 		fmt.Fprintf(b, "%s\n", p.warn(fmt.Sprintf(
 			"contract grants ignored: %s (not committed at the base revision)",
@@ -136,6 +137,23 @@ func writeHeader(b *strings.Builder, p Palette, version string, r verify.Result)
 		}
 		fmt.Fprintf(b, "risk domains: %s\n", strings.Join(names, ", "))
 	}
+}
+
+// writeAcceptance says how many tests the contract names and how many of them
+// the change named for itself, which a reader weighs differently from a test
+// somebody committed before the work began.
+func writeAcceptance(b *strings.Builder, tests []admission.AcceptanceTest) {
+	if len(tests) == 0 {
+		return
+	}
+	own := 0
+	for _, test := range tests {
+		if !test.Committed {
+			own++
+		}
+	}
+	fmt.Fprintf(b, "acceptance: %d test(s) named by the contract, %d of them by this change itself\n",
+		len(tests), own)
 }
 
 // writeVulnDB reports the snapshot that produced the security evidence. The
@@ -167,12 +185,25 @@ func writeScope(b *strings.Builder, r verify.Result) {
 	case r.Change.FullScope:
 		fmt.Fprintf(b, "scope: whole module (%d packages)\n", len(r.Execution.Packages))
 	case r.Change.HasBase():
-		fmt.Fprintf(b, "scope: %d changed files against %s (%s), %d packages, %d test packages\n",
-			len(r.Change.Files), shortRev(r.Change.Base), r.Change.BaseOrigin,
+		fmt.Fprintf(b, "scope: %d changed files against %s (%s%s), %d packages, %d test packages\n",
+			len(r.Change.Files), shortRev(r.Change.Base), r.Change.BaseOrigin, baseModuleNote(r),
 			len(r.Execution.Packages), len(r.Execution.Tests))
 	default:
 		fmt.Fprintf(b, "scope: %d changed files, no base revision available, %d packages\n",
 			len(r.Change.Files), len(r.Execution.Packages))
+	}
+}
+
+// baseModuleNote says what the base revision held of the module when that was
+// not the module itself, because it decides what "new" means in the rows below.
+func baseModuleNote(r verify.Result) string {
+	switch {
+	case r.Change.NewModule:
+		return "; the module is new there, so every finding is new"
+	case r.Change.MovedFrom != "":
+		return "; the module sits in " + r.Change.MovedFrom + " there, so nothing was compared"
+	default:
+		return ""
 	}
 }
 
@@ -198,6 +229,11 @@ func writeCounts(b *strings.Builder, p Palette, r verify.Result, scope Scope) {
 	newFindings, preexisting, fixed, advisory := EvidenceCounts(r.Evidence)
 	fmt.Fprintf(b, "\nevidence: %d new, %d pre-existing, %d fixed, %d advisory; %d tool failure(s); %s\n",
 		newFindings, preexisting, fixed, advisory, len(r.Failures), r.Duration.Round(1e6))
+	if n := UnattributedCount(r.Evidence); n > 0 {
+		fmt.Fprintf(b, "%s\n", p.warn(fmt.Sprintf(
+			"unattributed: %d required finding(s) off the lines this change wrote; the base revision "+
+				"could not be judged, so they are neither blamed on the change nor forgiven", n)))
+	}
 	writeSlowestChecks(b, p, r)
 	writeMutation(b, p, r)
 	writeScopeNote(b, p, r, scope)
@@ -218,8 +254,9 @@ func writeMutation(b *strings.Builder, p Palette, r verify.Result) {
 	case m.Mutants == 0:
 		line = fmt.Sprintf("mutation: %d changed function(s) offer no construct to mutate", m.Targets)
 	default:
-		line = fmt.Sprintf("mutation: %d mutant(s) over %d changed function(s); %d ran, %d killed, %d survived",
-			m.Mutants, m.Targets, m.Ran, m.Killed, m.Survived)
+		line = fmt.Sprintf("mutation: %d mutant(s) over %d changed function(s) in %d package(s); "+
+			"%d ran, %d killed, %d survived; a test noticed one in %d package(s)",
+			m.Mutants, m.Targets, m.Packages, m.Ran, m.Killed, m.Survived, m.PackagesNoticed)
 		if m.Unbuilt > 0 {
 			line += fmt.Sprintf(", %d did not build", m.Unbuilt)
 		}

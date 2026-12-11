@@ -73,12 +73,16 @@ func evaluateOne(
 	obligations := in.Plan.ObligationsFor(dim)
 
 	var violations, supporting []evidence.Evidence
+	unattributed := false
 	for _, e := range found {
-		if in.Blocking != nil && in.Blocking(e) {
+		switch {
+		case in.Blocking != nil && in.Blocking(e):
 			violations = append(violations, e)
-			continue
+		case e.State == evidence.StateUnattributed && e.Classification == evidence.ClassificationRequired:
+			unattributed = true
+		default:
+			supporting = append(supporting, e)
 		}
-		supporting = append(supporting, e)
 	}
 	claim.EvidenceRefs = fingerprints(found)
 
@@ -87,18 +91,23 @@ func evaluateOne(
 			claim.MissingEvidence = append(claim.MissingEvidence, o.Kind)
 		}
 	}
+	// A required finding nothing could attribute is neither a violation nor
+	// support: what the claim lacks is the base revision's side of it.
+	if unattributed {
+		claim.MissingEvidence = append(claim.MissingEvidence, KindBaseComparison)
+	}
 	slices.Sort(claim.MissingEvidence)
 
 	switch {
 	case len(violations) > 0:
 		claim.State = ClaimFail
 		claim.Reason = failReason(violations)
-	case len(obligations) == 0:
-		claim.State = ClaimNotApplicable
-		claim.Reason = "this change activates no obligation for this dimension"
 	case len(claim.MissingEvidence) > 0:
 		claim.State = ClaimInconclusive
 		claim.Reason = inconclusiveReason(claim.MissingEvidence, unproducible)
+	case len(obligations) == 0:
+		claim.State = ClaimNotApplicable
+		claim.Reason = "this change activates no obligation for this dimension"
 	default:
 		claim.State = ClaimPass
 		claim.Reason = passReason(obligations, supporting)

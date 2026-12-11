@@ -419,6 +419,55 @@ func F(a int) int {
 	}
 }
 
+// TestMutantBudgetReachesEveryChangedPackage holds the budget to packages
+// before files: a package with more changed files than the budget has mutants
+// must not leave the packages after it with none.
+func TestMutantBudgetReachesEveryChangedPackage(t *testing.T) {
+	t.Parallel()
+	const branching = `package p
+
+// F branches twice.
+func F(a int) int {
+	if a > 1 {
+		return 1
+	}
+	if a > 2 {
+		return 2
+	}
+	return 0
+}
+`
+	dir := t.TempDir()
+	var targets []analyze.FunctionTarget
+	add := func(pkg, file string) {
+		writeSource(t, dir, pkg+"/"+file, branching)
+		targets = append(targets, analyze.FunctionTarget{Package: pkg, File: pkg + "/" + file, Name: "F"})
+	}
+	for i := range 20 {
+		add("alpha", fmt.Sprintf("f%02d.go", i))
+	}
+	for _, pkg := range []string{"beta", "gamma", "omega"} {
+		add(pkg, "p.go")
+	}
+
+	mutants, err := analyze.GenerateMutants(context.Background(), os.DirFS(dir), targets, 16)
+	if err != nil {
+		t.Fatalf("GenerateMutants: %v", err)
+	}
+	perPackage := map[string]int{}
+	for _, m := range mutants {
+		perPackage[m.Package]++
+	}
+	for _, pkg := range []string{"alpha", "beta", "gamma", "omega"} {
+		if perPackage[pkg] == 0 {
+			t.Errorf("GenerateMutants gave package %s no mutant, want every changed package reached: %v", pkg, perPackage)
+		}
+	}
+	if len(mutants) != 16 {
+		t.Errorf("GenerateMutants gave %d mutants, want the budget of 16", len(mutants))
+	}
+}
+
 func TestAntiWeakeningDetectsRemovedAssertions(t *testing.T) {
 	t.Parallel()
 	baseDir, headDir := t.TempDir(), t.TempDir()

@@ -11,7 +11,7 @@ the reasons.
 | Component | Pin | Rationale |
 |---|---|---|
 | Go toolchain | `go 1.27` in `go.mod`, `toolchain go1.27.0` | The harness needs `encoding/json/v2`, `os.Root`, `go/version`, the `goroutineleak` runtime profile, and the `go fix` analyzer suite. The repository under test may declare any Go version; the host must run the harness's. |
-| golangci-lint | `2.13.2`, exact, never `latest` | Run as an external executable only; its GPL-licensed internals are never imported or linked. Every candidate binary is verified against a pinned per-platform sha256. |
+| golangci-lint | `2.16.0`, exact, never `latest` | Run as an external executable only; its GPL-licensed internals are never imported or linked. Every candidate binary is verified against a pinned per-platform sha256. The release is the one built with go1.27.4, so it reads the export data of every go1.27 patch release up to go1.27.5; `doctor` runs it against the host toolchain to check. |
 | `golang.org/x/vuln` | `v1.7.0`, exact, in `go.mod` | The vulnerability scanner, in-process, against a local database snapshot. No govulncheck binary, no PATH probe. |
 | Goroutine-leak evidence | the Go runtime's `goroutineleak` profile, from the toolchain above | Read by a `TestMain` the harness injects into race runs through a build overlay. Nothing is vendored for it and nothing is installed. |
 | Uber Go Style Guide | commit `1d60a91aa5e87d443002e23c21903c49489dbde5` of `github.com/uber-go/guide` | Versioned policy source. Never fetched at runtime; a checked-in registry references this commit. |
@@ -276,9 +276,13 @@ Verification commands never write inside the worktree:
   INCONCLUSIVE if the two differ;
 - integration tests assert an unchanged status for every command, and the
   corpus run asserts the same against real repositories;
-- outside the worktree, verification writes exactly one thing: derived base
-  evidence in the cache, keyed by content. `--no-cache` disables it and must
-  not change a verdict.
+- outside the worktree, verification writes two things, both in the cache
+  and both switched off by `--no-cache`: derived base evidence, keyed by
+  content, which must not change a verdict; and one record of each finished
+  run under `runs/`, holding the verdict, the counts, the rule IDs that
+  blocked, the two revisions and the time, and no file name or message. No
+  verification command reads a run record. `goharness stats` adds them up and
+  `goharness stats --clear` deletes them.
 
 `setup`, `tools update` and `skill install` are the only commands that reach
 the network or write outside a repository, and every download is checksum
