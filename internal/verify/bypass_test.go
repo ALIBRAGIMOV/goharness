@@ -223,6 +223,19 @@ func TestBypassForgedLinterIsNotTrusted(t *testing.T) {
 		if result.Golangci.SHA256 != "" {
 			t.Fatalf("a forged linter was accepted with sha256 %q", result.Golangci.SHA256)
 		}
+		// One reason per obligation, and the one that names what was looked
+		// for: the lint check that runs anyway fails again on an empty linter
+		// and must not add a second reason with nothing in it.
+		reasons := map[admission.EvidenceKind]int{}
+		for _, u := range result.Unproducible {
+			reasons[u.Kind]++
+			if strings.Contains(u.Reason, `version ""`) || strings.Contains(u.Reason, "(found at )") {
+				t.Errorf("unproducible %s carries an empty linter: %q", u.Kind, u.Reason)
+			}
+		}
+		if reasons[admission.KindLintCorrectness] != 1 {
+			t.Errorf("%s has %d reasons, want one", admission.KindLintCorrectness, reasons[admission.KindLintCorrectness])
+		}
 	})
 }
 

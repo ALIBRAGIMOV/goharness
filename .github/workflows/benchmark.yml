@@ -1,0 +1,41 @@
+name: benchmark
+
+# The benchmark judges known changes to public repositories with the project's
+# own checks, an earlier release of the gate and this tree, and scores all
+# three against held-out tests. It clones other repositories, so it runs when
+# somebody asks for it and never on a push.
+
+on:
+  workflow_dispatch:
+    inputs:
+      depths:
+        description: comma-separated depths to run this tree at
+        default: standard
+      baseline:
+        description: tag of this repository to build the control gate from
+        default: v0.12.0
+
+permissions:
+  contents: read
+
+jobs:
+  run:
+    name: cases on public repositories
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          # The control gate is built from a tag, and the cases need history.
+          fetch-depth: 0
+      - name: the toolchain go.mod pins
+        id: toolchain
+        run: echo "version=$(sed -n 's/^toolchain go//p' go.mod)" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version: ${{ steps.toolchain.outputs.version }}
+      - run: go run ./cmd/goharness setup --no-skill
+      - name: three arms, scored against held-out tests
+        env:
+          DEPTHS: ${{ inputs.depths }}
+          BASELINE: ${{ inputs.baseline }}
+        run: go run ./benchmark run --work "${RUNNER_TEMP}/benchmark" --depths "$DEPTHS" --baseline "$BASELINE"

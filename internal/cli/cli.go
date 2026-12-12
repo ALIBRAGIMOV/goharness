@@ -19,12 +19,13 @@ import (
 	"github.com/ALIBRAGIMOV/goharness/internal/leakcheck"
 	"github.com/ALIBRAGIMOV/goharness/internal/policy"
 	"github.com/ALIBRAGIMOV/goharness/internal/report"
+	"github.com/ALIBRAGIMOV/goharness/internal/requirement"
 	"github.com/ALIBRAGIMOV/goharness/internal/tool"
 	"github.com/ALIBRAGIMOV/goharness/internal/verify"
 )
 
 // Version is the harness version recorded in every report.
-const Version = "0.12.0"
+const Version = "0.13.0"
 
 // Exit codes. They are the harness's contract with any caller.
 const (
@@ -80,6 +81,12 @@ func Main(ctx context.Context, args []string, streams Streams) int {
 		return runDoctor(ctx, rest, streams)
 	case "stats":
 		return runStats(rest, streams)
+	case "replay":
+		return runReplay(ctx, rest, streams)
+	case "explore":
+		return runExplore(ctx, rest, streams)
+	case "candidates":
+		return runCandidates(ctx, rest, streams)
 	case "skill":
 		return runSkill(ctx, rest, streams)
 	case "version":
@@ -157,6 +164,37 @@ type verifyFlags struct {
 	limit       int
 	jobs        int
 	timeout     time.Duration
+	// The behavioural flags: where a held-out requirement bundle is, which
+	// digest an owner approved, and how much computation the evidence may spend.
+	requirements string
+	approved     string
+	depth        string
+	budget       string
+	workers      int
+}
+
+// behaviour turns the behavioural flags into the options a run takes,
+// rejecting a value the run would otherwise have to guess at.
+func (f *verifyFlags) behaviour() (verify.Behaviour, error) {
+	out := verify.Behaviour{Requirements: f.requirements, Approved: f.approved, Workers: f.workers}
+	if f.depth != "" {
+		depth, ok := verify.ParseDepth(f.depth)
+		if !ok {
+			return verify.Behaviour{}, fmt.Errorf("unknown --depth %q; use quick, standard or deep", f.depth)
+		}
+		out.Depth = depth
+	}
+	if f.budget != "" {
+		budget, err := requirement.ParseBudget(f.budget)
+		if err != nil {
+			return verify.Behaviour{}, fmt.Errorf("--budget: %w", err)
+		}
+		out.Budget, out.BudgetSet = budget, true
+	}
+	if f.workers < 0 {
+		return verify.Behaviour{}, fmt.Errorf("--workers must be zero or a positive count, got %d", f.workers)
+	}
+	return out, nil
 }
 
 // Evidence rendering modes for --evidence.
@@ -231,6 +269,15 @@ func bindVerifyFlags(fs *flag.FlagSet, mode verify.Mode) *verifyFlags {
 	fs.IntVar(&f.limit, "evidence-limit", DefaultEvidenceLimit,
 		"how many findings `--evidence top` keeps, in consequence order")
 	fs.IntVar(&f.jobs, "jobs", 0, "checks to run at once; zero means one per CPU")
+	fs.StringVar(&f.requirements, "requirements", "",
+		"a `DIR` of protected requirements kept outside the tree under judgement")
+	fs.StringVar(&f.approved, "approve-requirements", "",
+		"the `DIGEST` of the working tree's requirements an owner approved")
+	fs.StringVar(&f.depth, "depth", "",
+		"how far behavioural evidence searches: quick, standard or deep")
+	fs.StringVar(&f.budget, "budget", "",
+		"generated inputs per property and seed, as a count (5000x) or a duration (30s)")
+	fs.IntVar(&f.workers, "workers", 0, "independent seeds each property is explored from; zero follows --depth")
 	fs.BoolFunc("v", "enable INFO diagnostics", func(string) error { f.verbosity = max(f.verbosity, 1); return nil })
 	fs.BoolFunc("vv", "enable DEBUG diagnostics", func(string) error { f.verbosity = 2; return nil })
 
@@ -270,6 +317,17 @@ func runVerification(ctx context.Context, command string, args []string, streams
 		errOut.linef("--jobs must be zero or a positive count, got %d", flags.jobs)
 		return ExitInconclusive
 	}
+	behaviour, err := flags.behaviour()
+	if err != nil {
+		errOut.linef("goharness %s: %v", command, err)
+		return ExitInconclusive
+	}
+	// A deep run was asked to spend computation, so the default budget that
+	// keeps an ordinary run bounded does not apply to it. A timeout the caller
+	// wrote down still does.
+	if behaviour.Depth == verify.DepthDeep && !flagGiven(fs, "timeout") {
+		flags.timeout = 0
+	}
 
 	logger := newLogger(streams.Err, LogOptions{Verbosity: flags.verbosity, JSON: flags.logJSON})
 	reportOut, textOut := streams.Out, streams.Out
@@ -281,7 +339,7 @@ func runVerification(ctx context.Context, command string, args []string, streams
 	result, err := verify.Run(ctx, Version, verify.Options{
 		Mode: mode, Dir: flags.dir, Base: flags.base, ContractPath: flags.contract,
 		Timeout: flags.timeout, Limit: int64(flags.jobs), Logger: logger, Progress: bar.Handle,
-		PlanOnly: flags.explainPlan, NoCache: flags.noCache,
+		PlanOnly: flags.explainPlan, NoCache: flags.noCache, Behaviour: behaviour,
 	})
 	bar.Clear()
 	if err != nil {
@@ -308,6 +366,14 @@ func runVerification(ctx context.Context, command string, args []string, streams
 	// is read-only, and a write from inside it would make the worktree guard
 	// report, correctly, that the tree changed while it was being judged.
 	return recordBaseline(textOut, result, code)
+}
+
+// flagGiven reports whether a flag was set on the command line, as against
+// holding its default.
+func flagGiven(fs *flag.FlagSet, name string) bool {
+	given := false
+	fs.Visit(func(f *flag.Flag) { given = given || f.Name == name })
+	return given
 }
 
 type renderInput struct {
@@ -411,7 +477,7 @@ func explainPlan(streams Streams, result verify.Result) int {
 	}
 	p.linef("\nobligations (%d):", len(result.Plan.Obligations))
 	for _, o := range result.Plan.Obligations {
-		p.linef("  %-22s claim=%-22s producer=%-22s %s", o.Kind, o.Claim, o.Producer, o.Because)
+		p.linef("  %-24s claim=%-22s producer=%-22s basis=%-9s %s", o.Kind, o.Claim, o.Producer, o.Basis, o.Because)
 	}
 	p.linef("\nchecks: %s", strings.Join(result.Execution.CheckIDs(), ", "))
 	return exitFor(p, ExitAdmitted)
@@ -442,21 +508,29 @@ func runExplain(args []string, streams Streams) int {
 // singlePositional parses flags that appear on either side of the one operand a
 // command takes, and reports whether it got exactly one.
 func singlePositional(fs *flag.FlagSet, args []string) (string, bool) {
+	operands, ok := positionals(fs, args)
+	if !ok || len(operands) != 1 {
+		return "", false
+	}
+	return operands[0], true
+}
+
+// positionals parses flags that appear before, between or after a command's
+// operands, and returns the operands in order. The flag package stops at the
+// first operand, which would turn every flag written after one into an operand
+// of its own.
+func positionals(fs *flag.FlagSet, args []string) ([]string, bool) {
 	var operands []string
 	for remaining := args; ; {
 		if err := fs.Parse(remaining); err != nil {
-			return "", false
+			return nil, false
 		}
 		if fs.NArg() == 0 {
-			break
+			return operands, true
 		}
 		operands = append(operands, fs.Arg(0))
 		remaining = fs.Args()[1:]
 	}
-	if len(operands) != 1 {
-		return "", false
-	}
-	return operands[0], true
 }
 
 // explainFingerprint resolves one row of a report by its fingerprint.

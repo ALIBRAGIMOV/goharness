@@ -133,13 +133,21 @@ func reportSkill(out *printer) {
 			out.linef("%s agent skill    %s: %v", mark(false), target.Agent, err)
 			continue
 		}
-		out.linef("%s agent skill    %s: %s (%s)", mark(status == skill.Current), target.Agent, status, target.Path)
 		switch status {
-		case skill.Missing, skill.Outdated:
+		case skill.Missing:
+			// Not installing the skill is a choice, and a machine that only runs
+			// the gate has no agent to install it for. A failure mark here made a
+			// working verifier read as a broken one.
+			out.linef("%s agent skill    %s: %s (%s)", optionalMark, target.Agent, status, target.Path)
+			out.linef("      optional: verification does not use it; `goharness skill install` adds it for an agent")
+		case skill.Outdated:
+			out.linef("%s agent skill    %s: %s (%s)", mark(false), target.Agent, status, target.Path)
 			out.linef("      fix: goharness skill install")
 		case skill.Foreign:
+			out.linef("%s agent skill    %s: %s (%s)", optionalMark, target.Agent, status, target.Path)
 			out.linef("      note: goharness skill install --force replaces it")
 		case skill.Current:
+			out.linef("%s agent skill    %s: %s (%s)", mark(true), target.Agent, status, target.Path)
 		}
 	}
 }

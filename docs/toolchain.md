@@ -94,6 +94,14 @@ linter cannot load it. This repository's CI runs that probe under the newest
 Go patch release on every push, and the job turning red is the signal that
 the pin has to move.
 
+The path analysis has the same exposure from the inside. It type-checks
+against export data through `golang.org/x/tools`, which is compiled into
+goharness, so the reader is as old as the goharness build: x/tools v0.49.0
+read nothing go1.27.4 writes, and every package was skipped. An import it
+cannot decode is now a tool failure that leaves `resource-flow` INCONCLUSIVE,
+and the same CI job runs the path analysis's tests under the newest Go patch
+release, so the day Go outruns x/tools is a red job here.
+
 ## Subprocess environment
 
 Every process the harness starts inherits a sanitised environment:

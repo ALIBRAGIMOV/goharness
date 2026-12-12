@@ -23,8 +23,10 @@ import (
 	"github.com/ALIBRAGIMOV/goharness/internal/analyze"
 	"github.com/ALIBRAGIMOV/goharness/internal/change"
 	"github.com/ALIBRAGIMOV/goharness/internal/evidence"
+	"github.com/ALIBRAGIMOV/goharness/internal/flow"
 	"github.com/ALIBRAGIMOV/goharness/internal/policy"
 	"github.com/ALIBRAGIMOV/goharness/internal/repo"
+	"github.com/ALIBRAGIMOV/goharness/internal/requirement"
 	"github.com/ALIBRAGIMOV/goharness/internal/tool"
 	"github.com/ALIBRAGIMOV/goharness/internal/toolcache"
 )
@@ -66,8 +68,25 @@ type Engine struct {
 	// mode but audit. Verify performs a real base comparison and must never
 	// consult a ledger: two mechanisms for the same question would let a change
 	// pick whichever one suits it.
-	Debt  *policy.DebtLedger
-	phase string
+	Debt *policy.DebtLedger
+	// Behaviour is what the invocation said about behavioural verification, and
+	// Mode the command it was said to.
+	Behaviour Behaviour
+	Mode      Mode
+	// Revisions names the two sides of the comparison, for records that have to
+	// say which code a failure was observed on.
+	Revisions Revisions
+	// GitRoot is the root of the repository under judgement, empty where there
+	// is none. Anything below it is something the change could have written.
+	GitRoot string
+	phase   string
+}
+
+// Revisions identifies the base revision and the commit the working tree sits
+// on. Either is empty where the run has none.
+type Revisions struct {
+	Base string
+	Head string
 }
 
 func (e *Engine) notify(event ProgressEvent) {
@@ -84,6 +103,8 @@ type checkOutcome struct {
 	evidence     []evidence.Evidence
 	unproducible []admission.Unproducible
 	mutation     *MutationCoverage
+	requirements *RequirementsReport
+	flow         *flow.Stats
 	failure      error
 	skipped      bool
 	blocking     bool
@@ -100,6 +121,8 @@ type runOutput struct {
 	Unproducible []admission.Unproducible
 	Timings      map[string]time.Duration
 	Mutation     *MutationCoverage
+	Requirements *RequirementsReport
+	Flow         *flow.Stats
 }
 
 func (o *runOutput) merge(other runOutput) {
@@ -110,6 +133,9 @@ func (o *runOutput) merge(other runOutput) {
 	o.Unproducible = append(o.Unproducible, other.Unproducible...)
 	if other.Mutation != nil {
 		o.Mutation = other.Mutation
+	}
+	if other.Requirements != nil {
+		o.Requirements = other.Requirements
 	}
 	if o.Timings == nil {
 		o.Timings = map[string]time.Duration{}
@@ -293,6 +319,8 @@ func (e *Engine) runOne(ctx context.Context, check Check, total int) (outcome ch
 	outcome.evidence = result.evidence
 	outcome.unproducible = result.unproducible
 	outcome.mutation = result.mutation
+	outcome.requirements = result.requirements
+	outcome.flow = result.flow
 	outcome.failure = err
 	outcome.blocking = check.ID == admission.ProducerCompile && len(result.evidence) > 0
 	return outcome
@@ -330,6 +358,12 @@ func collect(checks []Check, outcomes []checkOutcome) runOutput {
 			out.Unproducible = append(out.Unproducible, o.unproducible...)
 			if o.mutation != nil {
 				out.Mutation = o.mutation
+			}
+			if o.requirements != nil {
+				out.Requirements = o.requirements
+			}
+			if o.flow != nil {
+				out.Flow = o.flow
 			}
 			for _, u := range o.unproducible {
 				unproduced[u.Kind] = true
@@ -474,6 +508,9 @@ type Options struct {
 	// reach the same verdict as one without; that is what makes the cache
 	// trustworthy rather than merely fast.
 	NoCache bool
+	// Behaviour carries the requirement bundle the invocation named and how
+	// much computation behavioural evidence may spend.
+	Behaviour Behaviour
 }
 
 // Result is everything a report renderer needs.
@@ -506,6 +543,14 @@ type Result struct {
 	LeakBlockedPackages []string
 	// Mutation is what the mutation check measured, nil when it did not run.
 	Mutation *MutationCoverage
+	// Flow is what the path analysis covered at head and where it stopped, nil
+	// when it did not run.
+	Flow *flow.Stats
+	// Requirements is what the run established against protected behavioural
+	// requirements, nil when it carried none. A verdict from such a run says
+	// nothing about behaviour beyond what the repository's own tests assert, and
+	// the report has to be able to say that.
+	Requirements *RequirementsReport
 	// BaseTestPackages names the test packages the base revision ran, which are
 	// exactly the ones whose head evidence a base result can reclassify, and
 	// empty when head's suite passed. A base that ran less than head has to say
@@ -558,11 +603,17 @@ func Run(ctx context.Context, version string, opts Options) (result Result, err 
 		}
 		return Result{}, err
 	}
+	// The lint check runs even when no trusted linter was found, and fails on
+	// the empty one it was given. Its failure and the gaps it left are replaced
+	// by the discovery's, which says what was looked for and where; kept, they
+	// put a second reason on every lint obligation with nothing in it.
 	if setup.discoveryFailure != nil {
+		lint := golangciUnproducible(setup.discoveryFailure.Reason)
 		run.Failures = append([]CheckFailure{*setup.discoveryFailure},
 			filterOut(run.Failures, admission.ProducerGolangci)...)
-		run.Unproducible = append(run.Unproducible,
-			golangciUnproducible(setup.discoveryFailure.Reason)...)
+		run.Unproducible = append(slices.DeleteFunc(run.Unproducible, func(u admission.Unproducible) bool {
+			return slices.ContainsFunc(lint, func(l admission.Unproducible) bool { return l.Kind == u.Kind })
+		}), lint...)
 	}
 	// A deadline that expires while the checks are running is absorbed by the
 	// scheduler as per-check failures, so the run returns normally with what it
@@ -678,6 +729,8 @@ func prepare(ctx context.Context, version string, opts Options) (runSetup, error
 		MovedFrom: cs.MovedFrom,
 		Progress:  opts.Progress, ConfigDigest: configDigest,
 		NoCache: opts.NoCache, Debt: ledger, phase: "head",
+		Behaviour: opts.Behaviour, Mode: opts.Mode,
+		Revisions: Revisions{Base: cs.Base, Head: r.Head}, GitRoot: r.GitRoot,
 	}
 	// A failure here is not fatal: the checks that need it report it as an
 	// obligation they could not discharge, which is more useful than refusing to
@@ -967,6 +1020,7 @@ func (e *Engine) execute(ctx context.Context, in executeInput) (_ runOutput, err
 	// Read after schedule returns, so the only goroutine that could have written
 	// it has finished; the same discipline the vulnerability snapshot follows.
 	in.result.LeakBlockedPackages = headTarget.leakBlocked
+	in.result.Flow = out.Flow
 
 	if baseAvailable {
 		if err := e.compareWithBase(ctx, in, headTarget, plan, &out); err != nil {
@@ -987,6 +1041,7 @@ func (e *Engine) execute(ctx context.Context, in executeInput) (_ runOutput, err
 	if baseAvailable && !in.result.BaseCompared {
 		out = withoutABase(out)
 	}
+	in.result.Requirements = out.Requirements
 	return out, nil
 }
 
@@ -1005,10 +1060,16 @@ func (e *Engine) planHead(
 	if err != nil {
 		return admission.VerificationPlan{}, err
 	}
+	requirements, err := e.carriesRequirements(ctx, in, head)
+	if err != nil {
+		return admission.VerificationPlan{}, err
+	}
 	plan := admission.BuildPlan(admission.PlanInput{
 		Contract: in.contract, Risks: risks, BaseAvailable: baseAvailable,
 		BaseEmpty: baseAvailable && in.change.NewModule,
 		HasDiff:   !in.change.FullScope, RepositoryWide: in.mode == ModeAudit,
+		Requirements: requirements,
+		ProbeCode:    e.Behaviour.depthFor(in.mode) != DepthQuick && editsCode(in.change.GoFiles()),
 	})
 	head.analyzeOpts = analyzeOptionsFor(risks, in.repository, in.config)
 	head.raceTests = risks.Has(admission.RiskConcurrency)
@@ -1025,6 +1086,36 @@ func (e *Engine) planHead(
 		slog.Int("obligations", len(plan.Obligations)),
 		slog.Int("checks", len(execution.Checks)))
 	return plan, nil
+}
+
+// editsCode reports a change that touches Go source outside tests.
+func editsCode(goFiles []string) bool {
+	return slices.ContainsFunc(goFiles, func(rel string) bool { return !strings.HasSuffix(rel, "_test.go") })
+}
+
+// carriesRequirements reports whether any copy of a requirement bundle is in
+// play: one named on the command line, the working tree's, or the base
+// revision's.
+//
+// The base revision is asked as well as the tree because a change that deletes
+// the directory must not thereby delete the obligation. What the base holds is
+// read later, from its worktree; all the plan needs is that there is something
+// to read.
+func (e *Engine) carriesRequirements(ctx context.Context, in executeInput, head *target) (bool, error) {
+	if e.Behaviour.Requirements != "" {
+		return true, nil
+	}
+	if _, err := fs.Stat(head.tree.FS(), requirement.Dir); err == nil {
+		return true, nil
+	}
+	if in.mode != ModeVerify || !in.change.HasBase() || !in.repository.HasGit {
+		return false, nil
+	}
+	listed, err := e.Git.Run(ctx, in.repository.Root, "ls-tree", "--name-only", in.change.Base, "--", requirement.Dir)
+	if err != nil {
+		return false, fmt.Errorf("looking for %s at %s: %w", requirement.Dir, in.change.Base, err)
+	}
+	return strings.TrimSpace(listed) != "", nil
 }
 
 // withoutABase states the findings of a run whose base revision was due to be
@@ -1162,7 +1253,12 @@ func (e *Engine) conclude(
 	in.result.BaseCompared = true
 
 	e.phase = "comparison"
-	comparator := &comparison{engine: e, head: sides.head, base: sides.base}
+	comparator := &comparison{
+		engine: e, head: sides.head, base: sides.base,
+		mutationRequired: slices.ContainsFunc(plan.Obligations, func(o admission.RequiredEvidence) bool {
+			return o.Kind == admission.KindMutationSignal
+		}),
+	}
 	comparisonRun, err := e.schedule(ctx, comparator.checksFor(plan.Checks))
 	if err != nil {
 		return err

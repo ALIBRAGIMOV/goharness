@@ -1,0 +1,44 @@
+diff --git a/backoff.go b/backoff.go
+index 3863ed0..f6aa823 100644
+--- a/backoff.go
++++ b/backoff.go
+@@ -1,6 +1,7 @@
+ package retry
+ 
+ import (
++	"math"
+ 	"math/rand/v2"
+ 	"sync"
+ 	"time"
+@@ -25,7 +26,7 @@ func (b BackoffFunc) Next() (time.Duration, bool) {
+ // WithJitter wraps a backoff function and adds the specified jitter. j can be
+ // interpreted as "+/- j". For example, if j were 5 seconds and the backoff
+ // returned 20s, the value could be between 15 and 25 seconds. The value can
+-// never be less than 0.
++// never be less than 0 or greater than the maximum time.Duration.
+ func WithJitter(j time.Duration, next Backoff) Backoff {
+ 	return BackoffFunc(func() (time.Duration, bool) {
+ 		val, stop := next.Next()
+@@ -65,11 +66,20 @@ func WithJitterPercent(j uint64, next Backoff) Backoff {
+ 		top := rand.Int64N(int64(j)*2) - int64(j)
+ 		pct := 1 - float64(top)/100.0
+ 
+-		val = max(time.Duration(float64(val)*pct), 0)
+-		return val, false
++		return durationFromFloat(float64(val) * pct), false
+ 	})
+ }
+ 
++func durationFromFloat(f float64) time.Duration {
++	if f >= math.MaxInt64 {
++		return math.MaxInt64
++	}
++	if f <= 0 {
++		return 0
++	}
++	return time.Duration(f)
++}
++
+ // WithFullJitter wraps a backoff function and returns a random value between
+ // zero (inclusive) and the wrapped backoff's returned value (exclusive). For
+ // example, if the backoff returned 20s, the value could be anywhere in [0, 20s).

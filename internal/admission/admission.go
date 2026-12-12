@@ -87,17 +87,23 @@ const (
 	KindWorktreeReadOnly  EvidenceKind = "worktree-readonly"
 	KindScopeConformance  EvidenceKind = "scope-conformance"
 	KindAcceptance        EvidenceKind = "acceptance-tests"
+	KindRequirements      EvidenceKind = "behavioural-requirements"
 	KindRaceClean         EvidenceKind = "race-clean"
 	KindLeakClean         EvidenceKind = "goroutine-leak-clean"
 	KindPolicyGuard       EvidenceKind = "policy-guard"
 	KindGoroutineLifetime EvidenceKind = "goroutine-lifecycle"
 	KindBoundedResources  EvidenceKind = "bounded-resources"
+	KindResourceFlow      EvidenceKind = "resource-flow"
 	KindNetworkScan       EvidenceKind = "network-scan"
 	KindTxPairing         EvidenceKind = "tx-pairing"
 	KindMigrationOrder    EvidenceKind = "migration-order"
 	KindAPICompat         EvidenceKind = "api-compat"
 	KindAntiWeakening     EvidenceKind = "anti-weakening"
 	KindMutationSignal    EvidenceKind = "mutation-signal"
+	// KindMutationProbe is the mutation check run on a change that edits code
+	// and no test with it. It looks for the same thing as the signal and holds
+	// nothing to account: what it finds is advice.
+	KindMutationProbe     EvidenceKind = "mutation-probe"
 	KindBenchDelta        EvidenceKind = "bench-delta"
 	KindAllocDelta        EvidenceKind = "alloc-delta"
 	KindMaintainDelta     EvidenceKind = "maintainability-delta"
@@ -109,6 +115,64 @@ const (
 	KindBaseComparison EvidenceKind = "base-comparison"
 )
 
+// Basis says how the producer of an obligation knows what it reports. A claim
+// that passes is only as strong as the weakest basis under it, and a reader
+// deciding how far to trust an ADMITTED needs to see which it was.
+type Basis string
+
+// Bases, strongest statement about the running program first.
+const (
+	// BasisObserved means the code ran and this is what it did, on the runs
+	// that happened and no others.
+	BasisObserved Basis = "observed"
+	// BasisInferred means the fact was derived from the program's types and
+	// control flow without running it.
+	BasisInferred Basis = "inferred"
+	// BasisHeuristic means the source text was recognised by its shape and its
+	// names; code that does the same thing under other names is not seen.
+	BasisHeuristic Basis = "heuristic"
+	// BasisRecorded means a fact about the change itself: its files, its diff,
+	// its policy.
+	BasisRecorded Basis = "recorded"
+)
+
+// BasisOf reports how an obligation's producer knows what it reports. A kind
+// the table does not name is one whose producer reads the shape and names of
+// the source, which is the weakest basis and therefore the default: a new
+// obligation has to be listed to claim more.
+func BasisOf(kind EvidenceKind) Basis {
+	if basis, listed := bases()[kind]; listed {
+		return basis
+	}
+	return BasisHeuristic
+}
+
+// bases is the table BasisOf reads.
+func bases() map[EvidenceKind]Basis {
+	out := map[EvidenceKind]Basis{}
+	for _, kind := range []EvidenceKind{
+		KindTestsPass, KindAcceptance, KindRequirements, KindRaceClean, KindLeakClean,
+		KindMutationSignal, KindMutationProbe, KindBenchDelta, KindAllocDelta,
+	} {
+		out[kind] = BasisObserved
+	}
+	for _, kind := range []EvidenceKind{
+		KindCompileClean, KindVetClean, KindFixScan, KindInlineMigration, KindDialAddress,
+		KindLintCorrectness, KindLintReliability, KindLintSecurity, KindLintSimplicity,
+		KindLintOperability, KindLintArchitecture, KindLintReuse, KindAPICompat,
+		KindVulnerabilityScan, KindFormatClean, KindModuleTidy, KindComplexityMetrics, KindResourceFlow,
+	} {
+		out[kind] = BasisInferred
+	}
+	for _, kind := range []EvidenceKind{
+		KindChangeVisible, KindWorktreeReadOnly, KindScopeConformance, KindPolicyGuard,
+		KindMigrationOrder, KindDependencyDelta, KindBaseComparison,
+	} {
+		out[kind] = BasisRecorded
+	}
+	return out
+}
+
 // RequiredEvidence is one obligation the plan commits to producing. An
 // obligation with no produced result forces INCONCLUSIVE on its claim; it is
 // never silently downgraded to PASS.
@@ -117,6 +181,7 @@ type RequiredEvidence struct {
 	Producer string       `json:"producer"`
 	Claim    Dimension    `json:"claim"`
 	Because  string       `json:"because"`
+	Basis    Basis        `json:"basis"`
 }
 
 // QualityClaim is the judgement for one dimension of one run.

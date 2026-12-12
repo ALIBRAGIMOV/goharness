@@ -1,10 +1,12 @@
 package cli
 
 import (
+	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 
 	"github.com/ALIBRAGIMOV/goharness/internal/report"
 )
@@ -74,9 +76,22 @@ func writeDiff(w io.Writer, d report.Diff, asJSON, noColor bool, oldPath, newPat
 }
 
 func readDocument(path string) (report.Document, error) {
-	data, err := os.ReadFile(path)
+	data, err := readNamed(path)
 	if err != nil {
 		return report.Document{}, fmt.Errorf("reading the report: %w", err)
 	}
 	return report.ParseDocument(path, data)
+}
+
+// readNamed reads one file the caller named on the command line. The directory
+// is opened as a boundary and the file read by its base name, so the name
+// reaches exactly the file it spells and nothing a link inside it points at
+// outside that directory.
+func readNamed(path string) (_ []byte, err error) {
+	root, err := os.OpenRoot(filepath.Dir(path))
+	if err != nil {
+		return nil, err
+	}
+	defer func() { err = errors.Join(err, root.Close()) }()
+	return root.ReadFile(filepath.Base(path))
 }

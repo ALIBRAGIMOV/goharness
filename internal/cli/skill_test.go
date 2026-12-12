@@ -126,9 +126,12 @@ func TestDoctorReportsTheSkillCopies(t *testing.T) {
 	useGolangci(t)
 	dir := newFixtureRepo(t)
 	_, out, _ := invoke(t, "doctor", "--dir", dir)
-	if !strings.Contains(out, "agent skill    Claude Code: missing") ||
-		!strings.Contains(out, "fix: goharness skill install") {
-		t.Fatalf("doctor does not report a missing skill with its fix:\n%s", out)
+	// A missing skill is optional and must not read as a broken verifier: a
+	// machine that only runs the gate has no agent to install it for.
+	if !strings.Contains(out, "[--]   agent skill    Claude Code: missing") ||
+		!strings.Contains(out, "optional: verification does not use it") ||
+		strings.Contains(out, "[FAIL] agent skill") {
+		t.Fatalf("doctor does not report a missing skill as optional:\n%s", out)
 	}
 	if code, _, errOut := invoke(t, "skill", "install"); code != cli.ExitAdmitted {
 		t.Fatalf("skill install exit = %d\n%s", code, errOut)

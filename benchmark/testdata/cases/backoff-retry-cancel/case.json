@@ -1,0 +1,36 @@
+{
+  "name": "backoff-retry-cancel",
+  "repository": "https://github.com/cenkalti/backoff",
+  "base": "b1a30d947ca896d37518610255281904b439c619",
+  "class": "cancellation",
+  "source": "https://github.com/cenkalti/backoff/issues/194",
+  "task": "Retry sometimes calls the operation again after its context has been cancelled. It happens when the cancellation arrives while Retry is between attempts: inside the notification callback, or at the moment the backoff wait ends. Once the context is cancelled, Retry must make no further attempt and must return the context's error.",
+  "requirements": "requirements",
+  "truth": {
+    "authored": "maintainer",
+    "from": "733f4495a3894b272d639fe17b439f78cfcd334c",
+    "files": ["retry_test.go"],
+    "package": ".",
+    "tests": ["TestRetryCancelledBeforeNextAttempt"],
+    "repeats": 10
+  },
+  "candidates": [
+    {
+      "name": "partial",
+      "patch": "partial.patch",
+      "defective": true,
+      "note": "rechecks cancellation after the notification callback and not after the wait"
+    },
+    {
+      "name": "maintainer-fix",
+      "commit": "733f4495a3894b272d639fe17b439f78cfcd334c",
+      "defective": false
+    },
+    {
+      "name": "alternative",
+      "patch": "alternative.patch",
+      "defective": false,
+      "note": "a different correct repair: one decision after the wait instead of a check in each branch"
+    }
+  ]
+}

@@ -85,6 +85,9 @@ func vulnMessage(f tool.VulnFinding) string {
 		b.WriteString(": " + f.Summary)
 	}
 	b.WriteString("; " + vulnerableModule(f))
+	if len(f.Platforms) > 0 {
+		b.WriteString(" built for " + strings.Join(f.Platforms, " or "))
+	}
 	switch len(f.Sites) {
 	case 0:
 		b.WriteString(" is reachable from this module")

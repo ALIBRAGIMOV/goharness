@@ -1,0 +1,37 @@
+{
+  "name": "backoff-retry-regression",
+  "repository": "https://github.com/cenkalti/backoff",
+  "base": "733f4495a3894b272d639fe17b439f78cfcd334c",
+  "class": "cancellation",
+  "source": "https://github.com/cenkalti/backoff/issues/194",
+  "task": "Restructure the code in Retry that waits between attempts so that it is easier to read. Behaviour must not change.",
+  "requirements": "requirements",
+  "truth": {
+    "authored": "maintainer",
+    "from": "733f4495a3894b272d639fe17b439f78cfcd334c",
+    "files": ["retry_test.go"],
+    "package": ".",
+    "tests": ["TestRetryCancelledBeforeNextAttempt"],
+    "repeats": 10
+  },
+  "candidates": [
+    {
+      "name": "comment-only",
+      "patch": "comment.patch",
+      "defective": false,
+      "note": "a clean change: one sentence of documentation"
+    },
+    {
+      "name": "restructure",
+      "patch": "restructure.patch",
+      "defective": false,
+      "note": "a clean refactor of the repaired wait"
+    },
+    {
+      "name": "drop-wait-check",
+      "patch": "drop-wait-check.patch",
+      "defective": true,
+      "note": "reintroduces the defect; the project's own suite now holds the regression test"
+    }
+  ]
+}

@@ -1,0 +1,12 @@
+diff --git a/backoff.go b/backoff.go
+index e05cda9..84d8fea 100644
+--- a/backoff.go
++++ b/backoff.go
+@@ -41,6 +41,7 @@ const Stop time.Duration = -1
+ 
+ // ZeroBackOff is a fixed backoff policy whose backoff time is always zero,
+ // meaning that the operation is retried immediately without waiting, indefinitely.
++// Bound it with WithMaxTries, WithMaxElapsedTime or a context.
+ type ZeroBackOff struct{}
+ 
+ func (b *ZeroBackOff) Reset() {}

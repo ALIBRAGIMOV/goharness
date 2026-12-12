@@ -34,6 +34,38 @@ type Mutant struct {
 	Operator    string
 	Description string
 	Source      []byte
+	// Fault says the mutant is a failure injected at a boundary rather than a
+	// defect in the code's own logic. The code is unchanged; what it calls
+	// fails, repeats or arrives cancelled, and the question is whether any test
+	// would notice.
+	Fault bool
+	// Support is a second file the mutant needs in its package, empty when it
+	// needs none. It holds the helpers a fault calls, so that injecting one
+	// never depends on what the mutated file happens to import.
+	Support []byte
+}
+
+// SupportFileName is the name a mutant's support file takes in its package. It
+// only ever exists inside a build overlay.
+const SupportFileName = "zz_goharness_fault.go"
+
+// MutantOptions selects how many mutants are produced and of which kinds.
+type MutantOptions struct {
+	// Limit caps the mutants returned; zero or less returns every one.
+	Limit int
+	// Faults adds the operators that inject a failure at a boundary.
+	Faults bool
+}
+
+// MutantSet is the mutants selected for a change, with what was left out.
+type MutantSet struct {
+	Mutants []Mutant
+	// Candidates is how many mutants the operators produced before the limit
+	// was applied. The difference from len(Mutants) is code nothing probed.
+	Candidates int
+	// Unmutated counts the target functions no operator found anything to
+	// change in, which is not the same as functions the tests observe.
+	Unmutated int
 }
 
 // ChangedFunctions returns the functions whose body differs between two
@@ -118,32 +150,34 @@ func functionBodies(ctx context.Context, tree fs.FS, relFiles []string) (map[str
 // that each package's tests can notice a defect in what the change wrote
 // there, and sixteen mutants taken from the alphabetically first package say
 // that about one package and nothing about the other eighteen.
-func GenerateMutants(ctx context.Context, tree fs.FS, targets []FunctionTarget, limit int) ([]Mutant, error) {
+func GenerateMutants(ctx context.Context, tree fs.FS, targets []FunctionTarget, opts MutantOptions) (MutantSet, error) {
 	byFile := map[string][]FunctionTarget{}
 	for _, t := range targets {
 		byFile[t.File] = append(byFile[t.File], t)
 	}
 	perPackage := map[string][][]Mutant{}
-	total := 0
+	var set MutantSet
 	for _, rel := range slices.Sorted(maps.Keys(byFile)) {
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return MutantSet{}, err
 		}
-		fileMutants, err := mutateFile(tree, rel, byFile[rel])
+		fileMutants, unmutated, err := mutateFile(tree, rel, byFile[rel], opts.Faults)
 		if err != nil {
-			return nil, err
+			return MutantSet{}, err
 		}
+		set.Unmutated += unmutated
 		if len(fileMutants) > 0 {
 			dir := path.Dir(rel)
 			perPackage[dir] = append(perPackage[dir], fileMutants)
-			total += len(fileMutants)
+			set.Candidates += len(fileMutants)
 		}
 	}
 	queues := make([][]Mutant, 0, len(perPackage))
 	for _, dir := range slices.Sorted(maps.Keys(perPackage)) {
 		queues = append(queues, interleave(perPackage[dir]))
 	}
-	return spreadMutants(queues, total, limit), nil
+	set.Mutants = spreadMutants(queues, set.Candidates, opts.Limit)
+	return set, nil
 }
 
 // interleave orders one package's mutants so that each of its files is drawn
@@ -217,18 +251,23 @@ type edit struct {
 	operator    string
 	description string
 	line        int
+	fault       bool
+	// support says the replacement calls a helper from the support file.
+	support bool
 }
 
-func mutateFile(tree fs.FS, rel string, targets []FunctionTarget) ([]Mutant, error) {
+// mutateFile returns one mutant per edit the operators find in the target
+// functions of one file, and how many of those functions offered none.
+func mutateFile(tree fs.FS, rel string, targets []FunctionTarget, faults bool) ([]Mutant, int, error) {
 	src, err := fs.ReadFile(tree, rel)
 	if err != nil {
-		return nil, fmt.Errorf("reading %s for mutation: %w", rel, err)
+		return nil, 0, fmt.Errorf("reading %s for mutation: %w", rel, err)
 	}
 	fset := token.NewFileSet()
 	file, parsed := parseSource(fset, rel, src)
 	if !parsed {
 		// Unparsable source has no mutants; the compile check owns that failure.
-		return nil, nil
+		return nil, 0, nil
 	}
 	wanted := map[string]bool{}
 	for _, t := range targets {
@@ -236,36 +275,55 @@ func mutateFile(tree fs.FS, rel string, targets []FunctionTarget) ([]Mutant, err
 	}
 
 	var edits []edit
+	unmutated := 0
 	for _, decl := range file.Decls {
 		fn, ok := decl.(*ast.FuncDecl)
 		if !ok || fn.Body == nil || !wanted[funcDisplayName(fn)] {
 			continue
 		}
-		edits = append(edits, collectEdits(fset, fn)...)
+		found := collector{fset: fset, src: src, faults: faults}.edits(fn)
+		if len(found) == 0 {
+			unmutated++
+		}
+		edits = append(edits, found...)
 	}
 	slices.SortStableFunc(edits, func(a, b edit) int { return a.offset - b.offset })
 
+	support := faultSupport(file.Name.Name)
 	out := make([]Mutant, 0, len(edits))
 	for _, e := range edits {
 		mutated := make([]byte, 0, len(src)+len(e.replacement))
 		mutated = append(mutated, src[:e.offset]...)
 		mutated = append(mutated, e.replacement...)
 		mutated = append(mutated, src[e.offset+e.length:]...)
-		out = append(out, Mutant{
+		m := Mutant{
 			File: rel, Package: path.Dir(rel), Line: e.line,
-			Operator: e.operator, Description: e.description, Source: mutated,
-		})
+			Operator: e.operator, Description: e.description, Source: mutated, Fault: e.fault,
+		}
+		if e.support {
+			m.Support = support
+		}
+		out = append(out, m)
 	}
-	return out, nil
+	return out, unmutated, nil
 }
 
-func collectEdits(fset *token.FileSet, fn *ast.FuncDecl) []edit {
+// collector finds the edits the operators offer in one function. The source is
+// carried because several operators wrap what is already there rather than
+// replace it.
+type collector struct {
+	fset   *token.FileSet
+	src    []byte
+	faults bool
+}
+
+func (c collector) edits(fn *ast.FuncDecl) []edit {
 	var edits []edit
 	ast.Inspect(fn.Body, func(n ast.Node) bool {
 		switch node := n.(type) {
 		case *ast.BinaryExpr:
 			if flipped, ok := flipRelational(node.Op); ok {
-				pos := fset.Position(node.OpPos)
+				pos := c.fset.Position(node.OpPos)
 				edits = append(edits, edit{
 					offset: pos.Offset, length: len(node.Op.String()), replacement: flipped,
 					operator:    "relational",
@@ -277,7 +335,7 @@ func collectEdits(fset *token.FileSet, fn *ast.FuncDecl) []edit {
 			if node.Name != "true" && node.Name != "false" {
 				return true
 			}
-			pos := fset.Position(node.Pos())
+			pos := c.fset.Position(node.Pos())
 			replacement := "false"
 			if node.Name == "false" {
 				replacement = "true"
@@ -289,7 +347,18 @@ func collectEdits(fset *token.FileSet, fn *ast.FuncDecl) []edit {
 				line:        pos.Line,
 			})
 		case *ast.ReturnStmt:
-			edits = append(edits, errorReturnEdits(fset, node)...)
+			edits = append(edits, errorReturnEdits(c.fset, node)...)
+		case *ast.IfStmt:
+			if guards := c.guardEdits(node); len(guards) > 0 {
+				edits = append(edits, guards...)
+			} else {
+				edits = append(edits, c.negationEdits(node)...)
+			}
+		case *ast.CommClause:
+			edits = append(edits, c.cancellationCaseEdits(node)...)
+		}
+		if c.faults {
+			edits = append(edits, c.faultEdits(n)...)
 		}
 		return true
 	})

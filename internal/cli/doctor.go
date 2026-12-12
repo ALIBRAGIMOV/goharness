@@ -236,6 +236,9 @@ func humanBytes(n int64) string {
 	return fmt.Sprintf("%.1f %ciB", float64(n)/float64(div), "KMGTPE"[exp])
 }
 
+// optionalMark labels something a working verifier does not need.
+const optionalMark = "[--]  "
+
 func mark(ok bool) string {
 	if ok {
 		return "[ok]  "

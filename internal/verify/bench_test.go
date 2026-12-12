@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"strings"
 	"testing"
 
 	"github.com/ALIBRAGIMOV/goharness/internal/admission"
@@ -91,5 +92,34 @@ func TestTimeRegressionNeedsEvidenceBeyondTheMeasurementSpread(t *testing.T) {
 				t.Fatalf("timeRegression = %t, want %t", got, c.regressed)
 			}
 		})
+	}
+}
+
+// TestAComparisonNeedsEverySampleItTook holds the time comparison to the
+// samples it was promised. With one sample a side has no spread, so a single
+// reading taken under load would stand for the benchmark; the shortfall is
+// reported instead of compared.
+func TestAComparisonNeedsEverySampleItTook(t *testing.T) {
+	t.Parallel()
+	samples := func(n int, ns float64) tool.BenchResult {
+		out := tool.BenchResult{}
+		for range n {
+			out.Samples = append(out.Samples, tool.BenchSample{NsPerOp: ns})
+		}
+		return out
+	}
+	full := tool.BenchSamples
+	if _, short := undersampled("BenchmarkX", samples(full, 50), samples(full, 98)); short {
+		t.Errorf("a benchmark with every sample on both sides was held back from the comparison")
+	}
+	for name, sides := range map[string][2]tool.BenchResult{
+		"one head sample":  {samples(full, 50), samples(1, 98)},
+		"one base sample":  {samples(1, 50), samples(full, 98)},
+		"no sample at all": {samples(0, 50), samples(full, 98)},
+	} {
+		u, short := undersampled("BenchmarkX", sides[0], sides[1])
+		if !short || u.Kind != admission.KindBenchDelta || !strings.Contains(u.Reason, "too few to tell the change from the machine") {
+			t.Errorf("%s: undersampled = %+v, %t; want the shortfall reported", name, u, short)
+		}
 	}
 }

@@ -112,6 +112,12 @@ jobs:
       - run: go run ./cmd/goharness setup
       - name: the pinned linter reads what this Go compiles
         run: go run ./cmd/goharness doctor
+      # The path analysis reads export data too, through golang.org/x/tools
+      # compiled into goharness. A Go patch release that changes the format
+      # turns these tests red: an import the analysis cannot decode is a tool
+      # failure, never a package quietly left out.
+      - name: the path analysis reads what this Go compiles
+        run: go test ./internal/flow -count=1
 
   bypasses:
     name: bypass corpus

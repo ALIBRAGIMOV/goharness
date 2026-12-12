@@ -108,3 +108,48 @@ func TestRunBenchmarksQuotesTheOutputNotTheEventStream(t *testing.T) {
 		t.Fatalf("go test ran %d time(s); nothing to skip, so once", len(runner.calls))
 	}
 }
+
+// splitBenchStream is what go test -json writes when a benchmark runs long
+// enough for the converter to flush its name before its result: the line
+// arrives as two output events, the name padded with a tab and then the
+// measurements without it.
+const splitBenchStream = `{"Action":"start","Package":"example.com/lib"}
+{"Action":"run","Package":"example.com/lib","Test":"BenchmarkSlow"}
+{"Action":"output","Package":"example.com/lib","Test":"BenchmarkSlow","Output":"=== RUN   BenchmarkSlow\n"}
+{"Action":"output","Package":"example.com/lib","Test":"BenchmarkSlow","Output":"BenchmarkSlow\n"}
+{"Action":"output","Package":"example.com/lib","Test":"BenchmarkSlow","Output":"BenchmarkSlow-8   \t"}
+{"Action":"run","Package":"example.com/other","Test":"BenchmarkElsewhere"}
+{"Action":"output","Package":"example.com/other","Test":"BenchmarkElsewhere","Output":"BenchmarkElsewhere-8   \t"}
+{"Action":"output","Package":"example.com/lib","Test":"BenchmarkSlow","Output":"    2080\t     56325 ns/op\t   39910 B/op\t     121 allocs/op\n"}
+{"Action":"output","Package":"example.com/other","Test":"BenchmarkElsewhere","Output":"     500\t      2048 ns/op\n"}
+{"Action":"output","Package":"example.com/lib","Test":"BenchmarkFast","Output":"BenchmarkFast-8   \t 1000000\t      1024 ns/op\t     256 B/op\t       4 allocs/op\n"}
+{"Action":"output","Package":"example.com/lib","Output":"PASS\n"}
+{"Action":"pass","Package":"example.com/lib"}
+`
+
+// TestASplitResultLineIsStillOneSample holds the parser to every measurement
+// the stream carries. A result whose name and numbers arrive in separate
+// events, even with another package's output between them, is one sample of
+// that benchmark; losing it leaves a comparison with fewer samples than it was
+// promised, and a single disturbed sample then decides a verdict.
+func TestASplitResultLineIsStillOneSample(t *testing.T) {
+	t.Parallel()
+	stream, err := parseBenchmarkStream(splitBenchStream)
+	if err != nil {
+		t.Fatalf("parseBenchmarkStream: %v", err)
+	}
+	want := map[string]BenchSample{
+		"BenchmarkSlow":      {NsPerOp: 56325, BytesPerOp: 39910, AllocsPerOp: 121},
+		"BenchmarkElsewhere": {NsPerOp: 2048},
+		"BenchmarkFast":      {NsPerOp: 1024, BytesPerOp: 256, AllocsPerOp: 4},
+	}
+	for name, sample := range want {
+		got := stream.results[name].Samples
+		if len(got) != 1 || got[0] != sample {
+			t.Errorf("%s = %+v, want the one sample %+v", name, got, sample)
+		}
+	}
+	if len(stream.results) != len(want) {
+		t.Errorf("results = %+v, want exactly %d benchmarks", stream.results, len(want))
+	}
+}

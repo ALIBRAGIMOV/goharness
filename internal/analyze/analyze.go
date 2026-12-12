@@ -213,6 +213,7 @@ func (u *unit) scan(opts Options) []Finding {
 		s.scanArchitecture()
 		s.scanForwarding()
 		s.scanDeprecations()
+		s.scanHarnessDetection()
 		if opts.Concurrency {
 			s.scanConcurrency()
 		}

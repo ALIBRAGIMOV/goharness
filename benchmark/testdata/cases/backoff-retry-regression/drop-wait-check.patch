@@ -1,0 +1,14 @@
+diff --git a/retry.go b/retry.go
+index 6f26e68..f1041b9 100644
+--- a/retry.go
++++ b/retry.go
+@@ -197,9 +197,6 @@ func Retry[T any](ctx context.Context, operation Operation[T], opts ...RetryOpti
+ 		args.Timer.Start(next)
+ 		select {
+ 		case <-args.Timer.C():
+-			if cerr := context.Cause(ctx); cerr != nil {
+-				return res, &RetryError{LastErr: lastErr, Cause: cerr}
+-			}
+ 		case <-ctx.Done():
+ 			return res, &RetryError{LastErr: lastErr, Cause: context.Cause(ctx)}
+ 		}

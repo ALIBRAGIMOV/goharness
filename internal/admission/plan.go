@@ -21,9 +21,11 @@ const (
 	ProducerVulnScan     = "vuln-scan"
 	ProducerDependency   = "dependency-delta"
 	ProducerMetrics      = "metrics"
+	ProducerFlow         = "flow"
 	ProducerClone        = "clone-scan"
 	ProducerScope        = "scope-scan"
 	ProducerAcceptance   = "acceptance"
+	ProducerRequirements = "requirements"
 	ProducerPolicyGuard  = "policy-guard"
 	ProducerVisibility   = "change-visibility"
 	ProducerMigration    = "migration-scan"
@@ -75,6 +77,13 @@ type PlanInput struct {
 	// itself have no subject without one.
 	HasDiff        bool
 	RepositoryWide bool
+	// Requirements records that the run carries protected behavioural
+	// requirements: evaluators an owner approved, kept where the change could not
+	// rewrite them.
+	Requirements bool
+	// ProbeCode records that the change edits function bodies outside tests and
+	// that the run may spend a mutation probe on them.
+	ProbeCode bool
 }
 
 // BuildPlan turns a contract and a risk profile into the closed obligation set
@@ -87,46 +96,21 @@ func BuildPlan(in PlanInput) VerificationPlan {
 	}
 	add := func(kind EvidenceKind, producer string, claim Dimension, because string) {
 		plan.Obligations = append(plan.Obligations, RequiredEvidence{
-			Kind: kind, Producer: producer, Claim: claim, Because: because,
+			Kind: kind, Producer: producer, Claim: claim, Because: because, Basis: BasisOf(kind),
 		})
 	}
 
-	const always = "applies to every change"
-	add(KindCompileClean, ProducerCompile, DimCorrectness, always)
-	add(KindVetClean, ProducerVet, DimCorrectness, always)
-	add(KindFixScan, ProducerGoFix, DimSimplicity, always)
-	add(KindInlineMigration, ProducerGoFix, DimMaintainability, always)
-	add(KindDialAddress, ProducerGoFix, DimReliability, always)
-	// A -race run executes the same tests, so when concurrency risk activates
-	// it the plain run would only repeat work. One producer discharges both
-	// obligations rather than the suite running twice.
-	testProducer := ProducerTest
-	if in.Risks.Has(RiskConcurrency) {
-		testProducer = ProducerRaceTest
-	}
-	add(KindTestsPass, testProducer, DimCorrectness, always)
-	add(KindLintCorrectness, ProducerGolangci, DimCorrectness, always)
-	add(KindLintSimplicity, ProducerGolangci, DimSimplicity, always)
-	add(KindComplexityMetrics, ProducerMetrics, DimSimplicity, always)
-	add(KindFormatClean, ProducerGofmt, DimMaintainability, always)
-	add(KindModuleTidy, ProducerModTidy, DimArchitecture, always)
-	add(KindLintArchitecture, ProducerGolangci, DimArchitecture, always)
-	add(KindArchitectureScan, ProducerNative, DimArchitecture, always)
-	add(KindLintReuse, ProducerGolangci, DimReuse, always)
-	add(KindDuplicationScan, ProducerClone, DimReuse, always)
-	add(KindLintReliability, ProducerGolangci, DimReliability, always)
-	add(KindTestNatives, ProducerNative, DimTestEffectiveness, always)
-	add(KindLintSecurity, ProducerGolangci, DimSecurity, always)
-	add(KindLintOperability, ProducerGolangci, DimOperability, always)
-	add(KindHygieneScan, ProducerNative, DimPolicyIntegrity, always)
-	add(KindPolicyGuard, ProducerPolicyGuard, DimPolicyIntegrity, always)
-	add(KindWorktreeReadOnly, ProducerWorktree, DimPolicyIntegrity, always)
+	addStandingObligations(in.Risks, add)
 
 	if in.HasDiff {
 		add(KindChangeVisible, ProducerVisibility, DimCorrectness,
 			"a change is only judged where the toolchain can see it")
 	}
 	addContractObligations(in.Contract, add)
+	if in.Requirements {
+		add(KindRequirements, ProducerRequirements, DimRequirements,
+			"the run carries protected behavioural requirements")
+	}
 	if in.BaseAvailable && !in.BaseEmpty {
 		add(KindMaintainDelta, ProducerMaintainable, DimMaintainability,
 			"a base revision exists, so maintainability can be compared")
@@ -152,11 +136,46 @@ func BuildPlan(in PlanInput) VerificationPlan {
 		}
 		return strings.Compare(string(a.Kind), string(b.Kind))
 	})
-	plan.Checks = checksFor(plan.Obligations)
+	plan.Checks = checksFor(plan.Obligations, in.BaseAvailable)
 	return plan
 }
 
 type addFunc func(kind EvidenceKind, producer string, claim Dimension, because string)
+
+// addStandingObligations plans what every change owes, whatever it touches.
+func addStandingObligations(risks RiskProfile, add addFunc) {
+	const always = "applies to every change"
+	add(KindCompileClean, ProducerCompile, DimCorrectness, always)
+	add(KindVetClean, ProducerVet, DimCorrectness, always)
+	add(KindFixScan, ProducerGoFix, DimSimplicity, always)
+	add(KindInlineMigration, ProducerGoFix, DimMaintainability, always)
+	add(KindDialAddress, ProducerGoFix, DimReliability, always)
+	// A -race run executes the same tests, so when concurrency risk activates
+	// it the plain run would only repeat work. One producer discharges both
+	// obligations rather than the suite running twice.
+	testProducer := ProducerTest
+	if risks.Has(RiskConcurrency) {
+		testProducer = ProducerRaceTest
+	}
+	add(KindTestsPass, testProducer, DimCorrectness, always)
+	add(KindLintCorrectness, ProducerGolangci, DimCorrectness, always)
+	add(KindLintSimplicity, ProducerGolangci, DimSimplicity, always)
+	add(KindComplexityMetrics, ProducerMetrics, DimSimplicity, always)
+	add(KindFormatClean, ProducerGofmt, DimMaintainability, always)
+	add(KindModuleTidy, ProducerModTidy, DimArchitecture, always)
+	add(KindLintArchitecture, ProducerGolangci, DimArchitecture, always)
+	add(KindArchitectureScan, ProducerNative, DimArchitecture, always)
+	add(KindLintReuse, ProducerGolangci, DimReuse, always)
+	add(KindDuplicationScan, ProducerClone, DimReuse, always)
+	add(KindLintReliability, ProducerGolangci, DimReliability, always)
+	add(KindTestNatives, ProducerNative, DimTestEffectiveness, always)
+	add(KindLintSecurity, ProducerGolangci, DimSecurity, always)
+	add(KindLintOperability, ProducerGolangci, DimOperability, always)
+	add(KindResourceFlow, ProducerFlow, DimBoundedResources, always)
+	add(KindHygieneScan, ProducerNative, DimPolicyIntegrity, always)
+	add(KindPolicyGuard, ProducerPolicyGuard, DimPolicyIntegrity, always)
+	add(KindWorktreeReadOnly, ProducerWorktree, DimPolicyIntegrity, always)
+}
 
 // addContractObligations plans what a task contract asks for beyond the strict
 // policy. Both are the requirements-compliance claim, and without a contract
@@ -195,8 +214,16 @@ func addRiskObligations(plan *VerificationPlan, in PlanInput, add addFunc) {
 	if risks.Has(RiskTests) && compared {
 		add(KindAntiWeakening, ProducerAntiWeaken, DimTestEffectiveness, "the change edits tests")
 	}
-	if risks.Has(RiskTests) && in.BaseAvailable {
+	switch {
+	case !in.BaseAvailable:
+	case risks.Has(RiskTests):
 		add(KindMutationSignal, ProducerMutation, DimTestEffectiveness, "the change edits tests")
+	case in.ProbeCode:
+		// A change that edits code and no test is the one whose tests were never
+		// asked whether they see it. The probe asks, and reports what it finds
+		// as advice: there is no edited test to hold to account for the answer.
+		add(KindMutationProbe, ProducerMutation, DimTestEffectiveness,
+			"the change edits code and no test with it")
 	}
 	if risks.Has(RiskHotPath) && compared {
 		add(KindBenchDelta, ProducerBenchmark, DimPerformance, "the change touches a benchmarked path")
@@ -207,7 +234,10 @@ func addRiskObligations(plan *VerificationPlan, in PlanInput, add addFunc) {
 	}
 }
 
-func checksFor(obligations []RequiredEvidence) []PlannedCheck {
+// checksFor turns the obligations into the checks that discharge them. compared
+// says a base revision will be judged beside the change, which moves the
+// producers that can use one into the phase that holds both trees.
+func checksFor(obligations []RequiredEvidence, compared bool) []PlannedCheck {
 	produces := map[string][]EvidenceKind{}
 	for _, o := range obligations {
 		if !slices.Contains(produces[o.Producer], o.Kind) {
@@ -224,12 +254,14 @@ func checksFor(obligations []RequiredEvidence) []PlannedCheck {
 		ProducerClone:        {ID: ProducerClone, Tool: "goharness"},
 		ProducerScope:        {ID: ProducerScope, Tool: "goharness"},
 		ProducerAcceptance:   {ID: ProducerAcceptance, Tool: "go test", DependsOn: []string{ProducerCompile}},
+		ProducerRequirements: {ID: ProducerRequirements, Tool: "go test -overlay", DependsOn: []string{ProducerCompile}, NeedsBase: compared},
 		ProducerPolicyGuard:  {ID: ProducerPolicyGuard, Tool: "goharness"},
 		ProducerVisibility:   {ID: ProducerVisibility, Tool: "go/build"},
 		ProducerMigration:    {ID: ProducerMigration, Tool: "goharness"},
 		ProducerDependency:   {ID: ProducerDependency, Tool: "goharness", NeedsBase: true},
 		ProducerWorktree:     {ID: ProducerWorktree, Tool: "git"},
 		ProducerVet:          {ID: ProducerVet, Tool: "go vet", DependsOn: []string{ProducerCompile}},
+		ProducerFlow:         {ID: ProducerFlow, Tool: "go/ssa", DependsOn: []string{ProducerCompile}},
 		ProducerGoFix:        {ID: ProducerGoFix, Tool: "go fix", DependsOn: []string{ProducerCompile}},
 		ProducerGolangci:     {ID: ProducerGolangci, Tool: "golangci-lint", DependsOn: []string{ProducerCompile}},
 		ProducerTest:         {ID: ProducerTest, Tool: "go test", DependsOn: []string{ProducerCompile}},

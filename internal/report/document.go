@@ -13,6 +13,7 @@ import (
 
 	"github.com/ALIBRAGIMOV/goharness/internal/admission"
 	"github.com/ALIBRAGIMOV/goharness/internal/evidence"
+	"github.com/ALIBRAGIMOV/goharness/internal/flow"
 	"github.com/ALIBRAGIMOV/goharness/internal/leakcheck"
 	"github.com/ALIBRAGIMOV/goharness/internal/policy"
 	"github.com/ALIBRAGIMOV/goharness/internal/tool"
@@ -47,6 +48,10 @@ type Document struct {
 	Unproducible            []Unproducible               `json:"unproducible"`
 	Summary                 Summary                      `json:"summary"`
 	Coverage                Coverage                     `json:"coverage"`
+	// Behaviour is what protected requirements established, with one complete
+	// record per failure. It is present in every document, and says so in words
+	// when the run carried no requirement at all.
+	Behaviour Behaviour `json:"behaviour"`
 	// Baseline is the burn-down of the acknowledged-debt ledger, present only in
 	// an audit that read one. Absent everywhere else, so a report from a run with
 	// no ledger is byte-for-byte what it always was.
@@ -183,6 +188,11 @@ type Coverage struct {
 	LocalScanPackages []string `json:"localScanPackages"`
 	// Mutation is what the mutation check measured; absent when it did not run.
 	Mutation *verify.MutationCoverage `json:"mutation,omitzero"`
+	// Flow is what the path analysis of transactions, locks and files covered,
+	// and where it let go: values handed on, locks it could not name, packages
+	// it could not build. Silence from that analysis means released or unknown,
+	// and these counts are what tells the two apart.
+	Flow *flow.Stats `json:"flow,omitzero"`
 	// BaseTestPackages names the test packages the base revision ran. The base
 	// runs a test package only where head's own run of it produced a failure or
 	// a leak, because those are the only rows a base result can reclassify;
@@ -456,6 +466,7 @@ func buildFull(version string, r verify.Result) Document {
 		Unproducible:     buildUnproducible(r.Unproducible),
 		Summary:          buildSummary(findings),
 		Coverage:         buildCoverage(r),
+		Behaviour:        buildBehaviour(r),
 		Baseline:         buildBaseline(r.Debt, findings),
 		PolicyShadow:     buildPolicyShadow(r.PolicyShadow),
 		Evidence:         findings,
@@ -573,6 +584,7 @@ func buildCoverage(r verify.Result) Coverage {
 		TestPackages:         nonNil(r.Execution.Tests),
 		LeakInjectionBlocked: nonNil(r.LeakBlockedPackages),
 		Mutation:             r.Mutation,
+		Flow:                 r.Flow,
 		LocalScanNarrowed:    r.Execution.LocalScope != nil,
 		LocalScanPackages:    nonNil(r.Execution.LocalScope),
 		BaseTestPackages:     nonNil(r.BaseTestPackages),

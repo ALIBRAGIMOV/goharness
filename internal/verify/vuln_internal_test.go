@@ -76,3 +76,19 @@ func TestVulnerabilityKeepsItsNameWhenCallersMove(t *testing.T) {
 			before.File, before.Package, after.File, after.Package)
 	}
 }
+
+func TestAPlatformBoundVulnerabilityNamesItsPlatformInTheMessage(t *testing.T) {
+	t.Parallel()
+	f := tool.VulnFinding{
+		OSV: "GO-2099-0003", Summary: "directory walk escapes its root", Module: tool.StdlibModule,
+		Found: "v1.27.0", Fixed: "v1.27.2", Package: "os", Platforms: []string{"windows"},
+		Sites: []tool.VulnSite{{File: "main.go", Line: 9}},
+	}
+	if got := vulnMessage(f); !strings.Contains(got, "os of the standard library at go1.27.0 built for windows is reached") {
+		t.Errorf("vulnMessage = %q, want the platform named", got)
+	}
+	f.Platforms = nil
+	if got := vulnMessage(f); strings.Contains(got, "built for") {
+		t.Errorf("vulnMessage = %q, want no platform for a vulnerability bound to none", got)
+	}
+}

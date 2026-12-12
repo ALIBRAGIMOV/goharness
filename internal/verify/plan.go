@@ -12,6 +12,7 @@ import (
 	"github.com/ALIBRAGIMOV/goharness/internal/admission"
 	"github.com/ALIBRAGIMOV/goharness/internal/change"
 	"github.com/ALIBRAGIMOV/goharness/internal/evidence"
+	"github.com/ALIBRAGIMOV/goharness/internal/flow"
 )
 
 // Mode selects scope and depth. Modes never change the quality threshold.
@@ -50,29 +51,52 @@ type checkResult struct {
 	evidence     []evidence.Evidence
 	unproducible []admission.Unproducible
 	mutation     *MutationCoverage
+	requirements *RequirementsReport
+	flow         *flow.Stats
 }
 
 // MutationCoverage is what the mutation check measured, so a discharged
 // obligation says how much of the change it looked at rather than only that
 // nothing was found wanting.
+//
+// The counts add up: Candidates is everything the operators could produce,
+// Mutants the part selected under the cap, and each selected mutant is exactly
+// one of run (killed or survived), not built, timed out, or not run. Whether a
+// survivor is equivalent to the original, and so could never be killed, is not
+// decided here and no count claims it.
 type MutationCoverage struct {
-	// Targets counts the changed functions offered to the mutation operators.
-	Targets int `json:"targets"`
-	// Mutants counts the defects generated from them.
-	Mutants int `json:"mutants"`
+	// Targets counts the changed functions offered to the mutation operators,
+	// and UnmutatedTargets the ones in which no operator found anything to
+	// change.
+	Targets          int `json:"targets"`
+	UnmutatedTargets int `json:"unmutatedTargets"`
+	// Candidates counts every mutant the operators produced, and Mutants the
+	// ones selected under the cap.
+	Candidates int `json:"candidates"`
+	Mutants    int `json:"mutants"`
 	// Packages counts the changed packages a mutant was generated in, and
-	// PackagesNoticed the ones where a test failed on one. One kill discharges
-	// the obligation, so the pair is what says how much of a change that spans
-	// packages the tests were shown to observe.
+	// PackagesNoticed the ones where a test failed on one.
 	Packages        int `json:"packages"`
 	PackagesNoticed int `json:"packagesNoticed"`
 	Ran             int `json:"ran"`
 	Killed          int `json:"killed"`
-	// Survived counts the mutants no test noticed in a package where no test
-	// noticed any.
+	// Survived counts the mutants no test noticed. On the first-kill path that
+	// is only the ones in a package where no test noticed any; an exhaustive
+	// run counts every one.
 	Survived int `json:"survived"`
 	Unbuilt  int `json:"unbuilt"`
 	TimedOut int `json:"timedOut"`
+	// NotRun counts the selected mutants that were never offered to a test:
+	// their package was settled by an earlier kill, or the budget ended.
+	NotRun int `json:"notRun"`
+	// Exhaustive says every selected mutant was offered to the tests. Without
+	// it one kill settles a package, and Killed says that a defect can be
+	// noticed there, not how many would be.
+	Exhaustive bool `json:"exhaustive"`
+	// Required says a search in which no test noticed anything fails the claim,
+	// which is the case where the change edits tests. Otherwise the check is a
+	// probe of a change that came with no test, and what it finds is advice.
+	Required bool `json:"required"`
 }
 
 type runFunc func(ctx context.Context) (checkResult, error)

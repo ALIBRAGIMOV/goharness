@@ -28,6 +28,7 @@ const (
 	RuleToleranceWidened  = "GH-WEAK-004"
 	RuleMutantsSurvived   = "GH-MUT-001"
 	RuleMutantUnnoticed   = "GH-MUT-002"
+	RuleMutantSurvived    = "GH-MUT-003"
 	RuleAPIBreak          = "GH-API-001"
 	RuleNewDependency     = "GH-DEP-001"
 	RuleBenchTimeDelta    = "GH-PERF-001"
@@ -378,6 +379,17 @@ func diffEvidenceRules() []Rule {
 			Consequence:    ConsequenceStructural,
 			Rationale:      "One killed mutant discharges the mutation obligation for a whole change. Where the change spans packages, a package whose own tests pass with a defect injected into what the change wrote there is code the suite executes without observing, and the kill that admitted the change happened in another package.",
 			Enforcement:    "overlay mutation engine (internal/verify)",
+			DocURL:         modelDoc,
+		},
+		{
+			ID:             RuleMutantSurvived,
+			Title:          "A mutation of the changed code survived the tests",
+			Pack:           PackDiffEvidence,
+			Classification: ClassAdvisory,
+			Lifecycle:      LifecycleExperimental,
+			Consequence:    ConsequenceStructural,
+			Rationale:      "An exhaustive mutation run offers every mutant of the changed functions to the tests. One that survives beside others that were killed marks a line the suite executes without asserting on. Some survivors are equivalent to the original and can never be killed; the run does not decide which, so the finding is advice.",
+			Enforcement:    "overlay mutation engine, exhaustive path (internal/verify)",
 			DocURL:         modelDoc,
 		},
 		{

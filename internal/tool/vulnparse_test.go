@@ -66,3 +66,33 @@ func TestVulnStreamIgnoresWhatIsOnlyImported(t *testing.T) {
 		t.Fatalf("parseVulnStream reported %+v for a vulnerability no code reaches, want none", findings)
 	}
 }
+
+// TestAPlatformBoundVulnerabilitySaysWhichPlatforms holds the finding to the
+// entry's own limits. A source scan reports every platform's vulnerabilities,
+// since source can be built for any of them, and one that exists only on
+// Windows read on a Mac as a finding the gate made up.
+func TestAPlatformBoundVulnerabilitySaysWhichPlatforms(t *testing.T) {
+	t.Parallel()
+	const stream = `
+{"osv":{"id":"GO-2099-0003","summary":"directory walk escapes its root","affected":[{"ecosystem_specific":{"imports":[
+  {"path":"os","goos":["windows"],"symbols":["Root.MkdirAll"]},
+  {"path":"internal/syscall/windows","goos":["windows"]}]}}]}}
+{"finding":{"osv":"GO-2099-0003","fixed_version":"v1.27.2","trace":[
+  {"module":"stdlib","version":"v1.27.0","package":"os","function":"MkdirAll","receiver":"*Root"},
+  {"module":"example.com/app","package":"example.com/app","function":"main","position":{"filename":"main.go","line":9}}]}}
+{"osv":{"id":"GO-2099-0004","summary":"everywhere","affected":[{"ecosystem_specific":{"imports":[{"path":"net/http"}]}}]}}
+{"finding":{"osv":"GO-2099-0004","fixed_version":"v1.27.2","trace":[
+  {"module":"stdlib","version":"v1.27.0","package":"net/http","function":"Serve"},
+  {"module":"example.com/app","package":"example.com/app","function":"main","position":{"filename":"main.go","line":10}}]}}
+`
+	findings, err := parseVulnStream(stream)
+	if err != nil || len(findings) != 2 {
+		t.Fatalf("parseVulnStream = %+v, %v; want two findings", findings, err)
+	}
+	if got := findings[0].Platforms; !slices.Equal(got, []string{"windows"}) {
+		t.Errorf("%s platforms = %v, want windows only", findings[0].OSV, got)
+	}
+	if got := findings[1].Platforms; len(got) != 0 {
+		t.Errorf("%s platforms = %v, want none: it is not bound to one", findings[1].OSV, got)
+	}
+}

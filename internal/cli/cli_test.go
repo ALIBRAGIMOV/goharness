@@ -754,6 +754,10 @@ func flagValue(t *testing.T, placeholder, dir string) string {
 		return "full"
 	case "N":
 		return "2"
+	case "B":
+		return "100x"
+	case "DIGEST":
+		return "sha256:0000"
 	default:
 		t.Fatalf("no test value for the usage placeholder %q", placeholder)
 		return ""

@@ -8,6 +8,7 @@ goharness is a deterministic admission gate for Go changes. It decides ADMITTED 
 
 - `docs/architecture.md`: pinned versions, dependencies, package layout, core decisions
 - `docs/admission-model.md`: claims, obligations, risk domains, the comparison, the report, the ledger, the CLI
+- `docs/behaviour.md`: protected requirements, evaluators, the failure record and replay, depth and assurance, mutation and faults, path analysis
 - `docs/toolchain.md`: tool provisioning, checksums, the cache, the offline vulnerability database
 - `docs/threat-model.md`: every route to an unearned ADMITTED and the test that keeps it closed
 
@@ -27,7 +28,7 @@ The task is complete only when the verdict is `ADMITTED`. Resolve every `FAIL` a
 
 What this run costs, and how to spend it:
 
-- On this repository it takes about nine minutes, and eight of them are `go test -race ./internal/verify`, the harness's own integration suite. The gate's overhead on top is about a minute. The default `--timeout` of 20m fits.
+- On this repository it takes about fifteen minutes. Twelve of them are the tests under the race detector, nearly all in `./internal/verify`, the harness's own integration suite, and under three are mutation. The default `--timeout` of 20m fits on a fast machine with little to spare; pass `--timeout 45m`, which is what CI passes, on a slower one.
 - It already runs gofmt, goimports, vet, `go fix`, `go mod tidy -diff`, golangci-lint, the tests under the race detector, benchmarks and mutation. Nothing in the list below needs to be run in full before it.
 - Run it **once, at the end**, detached (`nohup ... > /tmp/verify.json 2> /tmp/verify.err &`), because interactive shell tools cap a command at ten minutes and a run that is killed reports nothing. Do not rerun it after every edit; rerun it after the last edit.
 - Two runs for a byte-identical report are required only when you changed how findings are identified or compared (`internal/evidence`, an `Identity` assignment, `Realign`, `Compare`, the report renderers). CI performs that comparison on every push regardless, so it is not a local ritual.
@@ -43,6 +44,7 @@ goharness enforces rules on other codebases, so its own code holds to every one 
 - Comments state constraints the code cannot express. No comments that restate the code, no changelog-style comments, short doc comments on exported symbols.
 - Context is the first parameter of anything that blocks, spawns a process, or can be cancelled. Cleanup paths use `context.WithoutCancel` so cancellation never leaks a temp worktree.
 - A deprecation this repository introduces carries `//go:fix inline` when its replacement is a single call or value, so callers migrate with one command instead of by hand. The harness reports the omission as `GH-DEPRECATE-001`, and a gate that asks other people for this has to hold itself to it.
+- `.goharness/requirements/` holds this repository's own protected requirements: the verdict is a conjunction, a fingerprint ignores measurements. The gate judges a change by the copy in the base revision, so an edit there does not take effect in the change that makes it and is reported as `GH-REQ-002`. Change a requirement only when the requirement itself was wrong, in a change that says so, admitted with `--approve-requirements` and the digest the report names. Never edit one to make code pass.
 - If one of the harness's own checks fires on your new code, fix the code. Never soften a check to make your own code pass. If a check is genuinely too imprecise to block, classify it advisory in the registry with an honest written rationale.
 
 ## Narrow checks while you work
@@ -58,7 +60,7 @@ go fix -diff ./...                                                # seconds; whe
 go test ./internal/<pkg> -run 'TestName' -count=1                 # the test you wrote and its neighbours
 ```
 
-`go test ./internal/verify` as a whole is six minutes and under `-race` eight; run named tests while iterating, and let `verify --agent` run the suite. Never run `go test ./...` and `go test -race ./...` back to back by hand: the second contains the first, and the gate contains both.
+`go test ./internal/verify` as a whole is ten minutes and under `-race` twelve; run named tests while iterating, and let `verify --agent` run the suite. Never run `go test ./...` and `go test -race ./...` back to back by hand: the second contains the first, and the gate contains both.
 
 Every integration test in `internal/verify` builds a git repository and runs the whole pipeline, and costs every future gate run one to three seconds under the race detector. When one producer is under test, write a unit test of that producer; add an integration test for a property of the verdict.
 
@@ -79,7 +81,11 @@ cmd/goharness        main: signal handling, exit codes only
 internal/cli         subcommand dispatch, flags, help, colors, progress
 internal/admission   TaskContract, QualityClaim, RiskProfile, VerificationPlan, Decide
 internal/repo        repository discovery, git, worktree snapshots
-internal/verify      pipeline engine, check scheduling, base/head orchestration
+internal/verify      pipeline engine, check scheduling, base/head orchestration,
+                     the judgement of requirements, replay, exploration, candidates
+internal/requirement protected requirements: directives, bundles, digests, drift
+internal/evaluate    builds and runs evaluators against one tree; observes, never judges
+internal/flow        SSA path analysis of transactions, locks and files
 internal/change      base resolution, ChangeSet, hunks, package graph, affected scope
 internal/policy      rule registry (GH-*, GCL-*, UBER-*, GO-*), packs, exceptions, ledger
 internal/tool        external process runners, golangci-lint, go toolchain
@@ -89,11 +95,15 @@ internal/analyze     native AST checks: suppressions, comments, tests, concurren
 internal/evidence    Evidence model, stable fingerprints, base/head comparison
 internal/report      text and JSON renderers (schema goharness.report/v2), report diff
 internal/skill       the agent skill the binary ships and installs
+benchmark            a separate command: cases on public repositories, three arms, scoring
 ```
 
 Rules that keep it healthy:
 
 - Verdict semantics live in `internal/admission` and `internal/verify`. A tool failure becomes a `CheckFailure` and INCONCLUSIVE; it never becomes evidence. Do not blur this line.
+- `internal/evaluate` is mechanism and `internal/verify` is judgement. An evaluator's outcome says what was observed on one tree; what that means for a change is decided in one place, `judge`, from the candidate's outcome and the base revision's. Do not teach the runner which tree is the candidate.
+- A requirement is met, violated or unverifiable. There is no fourth state in which it is assumed to hold, and an evaluator that skips, is absent, does not build or cannot be calibrated is unverifiable, never met.
+- Everything a search does is folded in a fixed order: outcomes in the order of the requirements, exploration jobs by position, the counterexample of the lowest seed. Which process finished first must never reach a report.
 - Evidence fingerprints exclude line numbers and any volatile data. Nothing time-based or random may enter the deterministic report portion.
 - Checks return values; the coordinator owns all aggregation. No shared mutable state across check goroutines. Concurrency is errgroup plus a weighted semaphore bounded by GOMAXPROCS.
 - Interfaces exist only at the two test seams: process execution (`tool.Runner`) and git (`repo.Git`). Do not introduce speculative interfaces.
@@ -110,7 +120,8 @@ Two suites exist because two properties only hold while someone keeps checking:
   found while using the harness becomes a case here before it is fixed.** Every
   case asserts a verdict that is not ADMITTED, or asserts that a grant had no
   effect, and every closure is paired with a false-positive guard so the fix
-  cannot be "reject more".
+  cannot be "reject more". The cases about protected requirements are in
+  `internal/verify/requirements_test.go`, beside the fixtures they share.
 - `internal/verify/corpus_test.go` runs the harness over published repositories
   at pinned commits. It is gated behind `GOHARNESS_CORPUS=1` because it clones
   and downloads; run it before promoting any rule from advisory to required, and
@@ -120,6 +131,13 @@ Two suites exist because two properties only hold while someone keeps checking:
 
 New rules enter as advisory and experimental. They become required only on
 corpus evidence, never on the strength of a fixture written to make them fire.
+
+`benchmark/` is where a claim about what the gate catches is measured rather
+than argued: `go run ./benchmark run` judges known changes to public
+repositories with the project's own CI, an earlier release of the gate and
+this tree, and scores all three against held-out tests none of them saw. A
+change to how behaviour is judged is not finished until that table has been
+run again, and a weakness it shows becomes a test before it is fixed.
 
 ## Testing conventions
 

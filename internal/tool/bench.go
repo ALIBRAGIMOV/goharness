@@ -172,11 +172,21 @@ type benchFailure struct {
 	name, pkg string
 }
 
+// parseBenchmarkStream reads a go test -json benchmark run.
+//
+// A measurement is read from whole lines only. The converter flushes a
+// benchmark's name as soon as the binary writes it, which for a benchmark that
+// runs for a while is before its numbers exist, so one result line can arrive
+// as two output events with other packages' events between them. Each
+// benchmark's text is therefore joined until its line ends; read event by
+// event, such a sample was dropped without a word and a comparison promised
+// several samples went ahead on fewer.
 func parseBenchmarkStream(stdout string) (*benchStream, error) {
 	dec := jsontext.NewDecoder(strings.NewReader(stdout))
 	stream := &benchStream{
 		results: map[string]BenchResult{}, running: map[string]string{}, output: map[string][]string{},
 	}
+	partial := map[string]string{}
 	for {
 		var ev testEvent
 		if err := json.UnmarshalDecode(dec, &ev); err != nil {
@@ -199,17 +209,35 @@ func parseBenchmarkStream(stdout string) (*benchStream, error) {
 				key := ev.Package + " " + ev.Test
 				stream.output[key] = append(stream.output[key], ev.Output)
 			}
-			name, sample, ok := parseBenchmarkLine(ev.Output)
-			if !ok {
-				continue
+			source := ev.Package + "\x00" + ev.Test
+			text := partial[source] + ev.Output
+			complete, rest := text, ""
+			if cut := strings.LastIndexByte(text, '\n'); cut < len(text)-1 {
+				complete, rest = text[:cut+1], text[cut+1:]
 			}
-			result := stream.results[name]
-			result.Name = name
-			result.Samples = append(result.Samples, sample)
-			stream.results[name] = result
+			if rest == "" {
+				delete(partial, source)
+			} else {
+				partial[source] = rest
+			}
+			for line := range strings.Lines(complete) {
+				stream.measure(line)
+			}
 		}
 	}
 	return stream, nil
+}
+
+// measure adds the sample one whole output line carries, if it carries one.
+func (s *benchStream) measure(line string) {
+	name, sample, ok := parseBenchmarkLine(line)
+	if !ok {
+		return
+	}
+	result := s.results[name]
+	result.Name = name
+	result.Samples = append(result.Samples, sample)
+	s.results[name] = result
 }
 
 // failure names the benchmark that brought the run down: the first one the

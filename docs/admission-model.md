@@ -5,6 +5,8 @@ how: the claims model, the obligations and their producers, the risk
 domains, the comparison against the base revision, the report, the debt
 ledger, the policy shadow, and the command surface. `docs/architecture.md`
 holds the mechanism; where the two conflict, this document wins.
+`docs/behaviour.md` is the normative description of protected requirements,
+their evaluators, and everything else that judges what a change does.
 
 ## The requirement
 
@@ -87,6 +89,14 @@ discharges it, and the claim it supports. The plan is the closed set of
 obligations; an obligation with no produced result forces INCONCLUSIVE on
 its claim, never PASS.
 
+Each obligation also carries a `basis`, which says how its producer knows
+what it reports: `observed` (the code ran and this is what it did),
+`inferred` (derived from types and control flow without running anything),
+`heuristic` (recognised by the shape and names of the source) or `recorded`
+(a fact about the change itself). A claim that passes is as strong as the
+weakest basis under it, and `--explain-plan` prints the basis beside each
+obligation.
+
 ### RiskProfile
 
 The risk domains a change touches, derived from the change set plus the
@@ -135,16 +145,16 @@ claims that own them.
 
 | Dimension | Applicability | Evidence producers |
 |---|---|---|
-| requirements-compliance | contract present, else N/A | scope conformance against the declared scope |
+| requirements-compliance | contract or protected requirements present, else N/A | scope conformance against the declared scope; the contract's acceptance tests; protected behavioural requirements, each run on the change and on the base revision (`docs/behaviour.md`) |
 | correctness | always | compile, `go vet`, `go test`, correctness-class linters, change visibility |
 | simplicity | always | native complexity, nesting and length metrics on changed functions; forwarding-layer and sole-implementation scans (advisory); `go fix` modernizers (advisory) |
 | maintainability | always | maintainability deltas base/head; `go fix` migration analyzers; deprecations without a `//go:fix inline` directive (advisory) |
 | architecture | always | layout policy: banned package names, internal boundaries, the project's dependency-direction rules |
 | appropriate-reuse | always | native clone detection over changed code, advisory first |
 | concurrency-safety | concurrency risk | `go test -race` on affected packages; the goroutine-lifecycle scan; the runtime goroutine-leak profile read by an injected `TestMain` |
-| bounded-resources | concurrency or network risk | goroutine spawn in an unbounded loop, `time.After` in a loop, variable-sized buffered channels, `http.Client` without a timeout |
+| bounded-resources | always; stricter under concurrency or network risk | the path analysis of transactions, locks and files (`resource-flow`, advisory); under risk: goroutine spawn in an unbounded loop, `time.After` in a loop, variable-sized buffered channels, `http.Client` without a timeout |
 | reliability | always; stricter under network risk | errcheck and errorlint class, panic-in-library scan, the `go fix` address-format analyzer; network risk adds timeout, cancellation and bounded-retry scans |
-| test-effectiveness | always; stricter under tests risk | `GH-TEST-*` natives; tests risk adds the anti-weakening comparison and mutation evidence |
+| test-effectiveness | always; stricter under tests risk | `GH-TEST-*` natives; tests risk adds the anti-weakening comparison and mutation evidence; a change that edits code and no test gets the mutation check as an advisory probe |
 | performance | hot-path risk | base/head benchmark comparison with `-benchmem` |
 | security | always; scan under dependency risk and in audit | gosec-class linters; the embedded vulnerability scanner |
 | operability | network or persistence risk | context propagation, shutdown and cleanup heuristics, resource closing |
@@ -158,6 +168,11 @@ claims that own them.
 - network changes require timeout, cancellation and bounded-retry checks;
 - persistence changes require transaction pairing and migration evidence;
 - test changes require anti-weakening and mutation evidence;
+- a run that carries protected requirements requires every one the change
+  reaches to be met: one it breaks fails requirements-compliance
+  (`GH-REQ-001`), one that cannot be decided leaves it INCONCLUSIVE, and an
+  edit to a committed requirement fails it (`GH-REQ-002`) until its owner
+  approves the new bytes;
 - public-API changes require compatibility evidence: an export-surface diff
   through `go/types` between base and head, where a removal or an
   incompatible signature fails unless the base contract grants
@@ -194,35 +209,73 @@ their enclosing declarations. The worktree is never written; mutants are
 temporary files applied with `go test -overlay`.
 
 Mutants are generated deterministically, ordered by file and offset: flipped
-relational operators, negated conditions, swapped boolean literals, `return
-err` replaced with `return nil`. The budget is at most sixteen mutants per
-run, spread across the changed packages first and across each package's files
-second, so that a change of nineteen packages is sampled as nineteen packages
-rather than as its alphabetically first one, sixty seconds per mutant and
-five minutes in total, with tests run only in the mutated package and its
-direct importers.
+relational operators, swapped boolean literals, `return err` replaced with
+`return nil`, a branch that handles an error or tests for cancellation
+disabled, the condition of any other `if` negated when it has no comparison
+to flip, and the cancellation case of a select made never ready. The default
+budget is at most sixteen mutants per run, spread across the changed packages
+first and across each package's files second, so that a change of nineteen
+packages is sampled as nineteen packages rather than as its alphabetically
+first one, sixty seconds per mutant and five minutes in total, with tests run
+only in the mutated package and its direct importers.
 
-Mutants go to the tests nearest them first, and a package is left alone once
-one of its mutants has been killed. One kill answers the obligation, but
-ending the whole pass there would admit a wide change on one mutant in its
-first package. The pass carries on into the other changed packages, so
-`coverage.mutation` states in how many of them a test was seen to notice a
-defect (`packages`, `packagesNoticed`); a single-package change still costs
-one test run. After the first kill a package whose mutant
+On the default path mutants go to the tests nearest them first, and a
+package is left alone once one of its mutants has been killed. One kill
+answers the obligation, but ending the whole pass there would admit a wide
+change on one mutant in its first package. The pass carries on into the other
+changed packages, so `coverage.mutation` states in how many of them a test
+was seen to notice a defect (`packages`, `packagesNoticed`); a single-package
+change still costs one test run. After the first kill a package whose mutant
 ran out of time is left alone as well. The wider search over importers runs
 only when nothing near any mutant noticed it, and a mutant whose wider search
 runs out of time is dropped rather than reported as a survivor.
 
-Outcomes: a killed mutant is the signal that tests observe the change;
-mutants surviving both passes fail test-effectiveness (`GH-MUT-001`); a
-budget exhausted before any mutant ran, no tests covering the mutated
-packages, or every survivor unconfirmed is INCONCLUSIVE with the reason
-naming which. A mutant that did not build is neither a kill nor a survivor,
-and a change where no mutant compiled is INCONCLUSIVE. Where a kill in one
-package admitted the change, a mutant that survived the tests of its own
-package, in a package where no mutant was killed, is reported as
-`GH-MUT-002`, advisory and experimental: only that package's own tests were
-tried, and the finding says so.
+One kill shows that a defect can be noticed in a package. It does not show
+how many would be, and the counts are kept so that nobody has to take it for
+more: `candidates` is every mutant the operators could produce, `mutants`
+the ones selected under the cap, and each selected mutant is exactly one of
+`ran` (`killed` or `survived`), `unbuilt`, `timedOut` or `notRun`.
+`unmutatedTargets` counts the changed functions no operator found anything to
+change in. Whether a survivor is equivalent to the original is not decided,
+and no count claims it. The text report prints the number of mutants nobody
+ran beside the number killed.
+
+`--depth deep` replaces the first-kill path: up to 240 mutants, at most
+three minutes each and forty-five in total, every one offered to its
+package's tests and then to the tests one import away, several at a time,
+and folded in mutant order so the report does not depend on which finished
+first. Each package's tests are first run once unmutated, and a mutant of
+that package is given ten times that measurement plus twenty seconds, never
+more than the three minutes: a mutant that makes a two-second suite hang is
+given up on in under a minute and counted as timed out, neither killed nor
+survived. A package whose tests fail with no mutant applied is offered none:
+a mutant that fails them shows nothing, so its mutants are counted as not
+run and never as killed. It adds
+the operators that inject a failure at a boundary instead of a defect in the
+code: a call through a selector that returned success returns an injected
+error, an HTTP response becomes a 503, a delivery-shaped call is performed
+twice, a call is handed a context already cancelled. Survivors of a deep run
+are advice: `GH-FAULT-001` for a fault nothing observes, `GH-MUT-002` for a
+package none of whose mutants was noticed, `GH-MUT-003` for one site the
+tests miss in code they otherwise watch.
+
+Outcomes where the change edits tests (`mutation-signal`): a killed mutant
+is the signal that tests observe the change; mutants surviving both passes
+with no kill anywhere fail test-effectiveness (`GH-MUT-001`); a budget
+exhausted before any mutant ran, no tests covering the mutated packages, or
+every survivor unconfirmed is INCONCLUSIVE with the reason naming which. A
+mutant that did not build is neither a kill nor a survivor, and a change
+where no mutant compiled is INCONCLUSIVE. Where a kill in one package
+admitted the change, a mutant that survived the tests of its own package, in
+a package where no mutant was killed, is reported as `GH-MUT-002`, advisory
+and experimental: only that package's own tests were tried, and the finding
+says so.
+
+A change that edits code and no test gets the same search as a probe
+(`mutation-probe`). There is no edited test to hold to account for the
+answer, so nothing it finds blocks and nothing it could not find out is a
+gap: survivors are `GH-MUT-002` as advice, and the counts carry the rest.
+`--depth quick` skips the probe.
 
 A change that edits no function body, or whose functions offer the operators
 nothing to damage, has nothing a test could fail to notice: the obligation is
@@ -304,6 +357,13 @@ Time is a regression only when the medians differ by more than the budget
 (default 15%) and the budget is still exceeded under the most conservative
 pairing the samples permit, head's fastest against base's slowest. Allocation
 counts are deterministic, so the budget alone decides there (default 10%).
+
+The pairing rests on each side's spread, so a benchmark compares only when it
+came back with every sample on both sides. `go test -json` can deliver one
+result line as two events, the name and then the numbers, and each
+benchmark's output is joined until its line ends before it is read. A
+benchmark short of samples anyway is not compared: the claim is INCONCLUSIVE
+with the counts, never decided by the one reading that arrived.
 
 A benchmark that panics or fails is named from the event stream, skipped,
 and its package run again, so one broken benchmark costs its own measurement
@@ -444,10 +504,22 @@ lines the change did not write.
 
 **`coverage`.** What the verdict rests on: the packages and files judged,
 the generated files exempted, the test packages, `leakInjectionBlocked`,
-`localScanNarrowed` with the directories examined, `baseTestPackages`, and
-`mutation` with the targets, mutants, packages offered a mutant, packages
-where a test noticed one, runs, kills, survivors, unbuilt and timed-out
-counts. A verdict whose scope is invisible is not auditable.
+`localScanNarrowed` with the directories examined, `baseTestPackages`,
+`mutation` with the counts described under "Mutation evidence", and `flow`
+with what the path analysis followed, released, reported, handed on, could
+not name and could not build. A verdict whose scope is invisible is not
+auditable.
+
+**`behaviour`.** Always present. `statement` is one sentence on what the
+verdict rests on for behaviour, and says so plainly when the run carried no
+protected requirement. `failures[]` holds one complete
+`goharness.failure/v1` record per requirement the change breaks, first,
+because they are the work. `requirements[]` holds every exercised
+requirement with its status, transition, assurance and bounds;
+`notExercised[]` the ones the change did not reach; `bundles[]` each copy
+that judged and what protects it; `drift` the committed requirement files
+the change touched; `problems[]` any bundle that could not be used.
+`docs/behaviour.md` describes every field.
 
 **Two axes on every finding.** `state` says whether the base revision
 already carried it: `new`, `preexisting`, `fixed`, `unattributed` where a
@@ -631,20 +703,34 @@ decision-relevant exists solely in a log.
 - `goharness` with no arguments prints structured help: purpose, command
   table, flags, the exit-code table, the agent protocol, two examples.
 - Every command supports `-h` with a usage line, flag documentation and
-  examples; `goharness help contract` documents the task contract.
+  examples; `goharness help contract` documents the task contract and
+  `goharness help requirements` the form of a protected requirement.
 - Unknown commands and rule IDs suggest the nearest valid name.
 - Colour on a TTY only; `NO_COLOR` and `--no-color` disable it. Progress on a
   TTY for long phases, erased before the final report; `--quiet` reduces
   output to the verdict line.
 - The human report leads with the verdict, the claim table, the evidence
   counts, the slowest checks past a minute, the mutation line, the scope
-  note and the debt line, then findings grouped by claim, then the smallest
+  note and the debt line, then the behaviour block (each requirement with
+  its status, and for a broken one what was observed, where to repair and
+  the replay command), then findings grouped by claim, then the smallest
   set of actions that would flip each failing claim.
+- `verify`, `audit` and `fast` take `--requirements DIR`,
+  `--approve-requirements DIGEST`, `--depth quick|standard|deep`, `--budget`
+  and `--workers`. A deep run has no default timeout.
+- `replay REPORT` runs the behavioural failures a report recorded again on
+  the current tree and exits 0, 1 or 2 for passes, reproduced or
+  unavailable. `explore` searches the fuzz requirements under a larger
+  budget, optionally one shard of the search, and merges shards.
+  `candidates --base REV REV...` judges several revisions against one copy
+  of the requirements. None of the three is an admission gate.
 - `doctor` prints a check table with an exact remediation per failure, and
   exits 2 when it found one. One of its checks is a probe: it lints a small
   synthetic module with the pinned linter under the toolchain on PATH,
   because a linter that matches its pin can still be unable to read what a
-  newer Go compiles, and then every run is INCONCLUSIVE.
+  newer Go compiles, and then every run is INCONCLUSIVE. An agent skill that
+  is not installed is marked optional and never as a failure: a machine that
+  only runs the gate has no agent to install it for.
 - `stats` adds up the run records: runs by verdict and mode; tasks, where a
   task is the verify runs of one module against one base revision up to the
   first ADMITTED; how many tasks were admitted and how many on the first

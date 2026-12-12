@@ -19,6 +19,7 @@ import (
 	"github.com/ALIBRAGIMOV/goharness/internal/analyze"
 	"github.com/ALIBRAGIMOV/goharness/internal/change"
 	"github.com/ALIBRAGIMOV/goharness/internal/evidence"
+	"github.com/ALIBRAGIMOV/goharness/internal/flow"
 	"github.com/ALIBRAGIMOV/goharness/internal/leakcheck"
 	"github.com/ALIBRAGIMOV/goharness/internal/policy"
 	"github.com/ALIBRAGIMOV/goharness/internal/tool"
@@ -91,29 +92,33 @@ type target struct {
 // and are skipped here.
 func (t *target) checksFor(planned []admission.PlannedCheck) []Check {
 	runners := map[string]runFunc{
-		admission.ProducerCompile:     t.runCompile,
-		admission.ProducerGofmt:       t.runGofmt,
-		admission.ProducerGoimports:   t.runGoimports,
-		admission.ProducerModTidy:     t.runModTidy,
-		admission.ProducerNative:      t.runNative,
-		admission.ProducerMetrics:     t.runMetrics,
-		admission.ProducerClone:       t.runClone,
-		admission.ProducerScope:       t.runScope,
-		admission.ProducerAcceptance:  t.runAcceptance,
-		admission.ProducerPolicyGuard: t.runPolicyGuard,
-		admission.ProducerVisibility:  t.runVisibility,
-		admission.ProducerMigration:   t.runMigration,
-		admission.ProducerVet:         t.runVet,
-		admission.ProducerGoFix:       t.runGoFix,
-		admission.ProducerGolangci:    t.runGolangci,
-		admission.ProducerTest:        t.runTests,
-		admission.ProducerRaceTest:    t.runRaceTests,
-		admission.ProducerVulnScan:    t.runVulnScan,
+		admission.ProducerCompile:      t.runCompile,
+		admission.ProducerGofmt:        t.runGofmt,
+		admission.ProducerGoimports:    t.runGoimports,
+		admission.ProducerModTidy:      t.runModTidy,
+		admission.ProducerNative:       t.runNative,
+		admission.ProducerMetrics:      t.runMetrics,
+		admission.ProducerClone:        t.runClone,
+		admission.ProducerScope:        t.runScope,
+		admission.ProducerAcceptance:   t.runAcceptance,
+		admission.ProducerPolicyGuard:  t.runPolicyGuard,
+		admission.ProducerVisibility:   t.runVisibility,
+		admission.ProducerMigration:    t.runMigration,
+		admission.ProducerVet:          t.runVet,
+		admission.ProducerGoFix:        t.runGoFix,
+		admission.ProducerGolangci:     t.runGolangci,
+		admission.ProducerTest:         t.runTests,
+		admission.ProducerRaceTest:     t.runRaceTests,
+		admission.ProducerVulnScan:     t.runVulnScan,
+		admission.ProducerFlow:         t.runFlow,
+		admission.ProducerRequirements: t.runRequirements,
 	}
 	checks := make([]Check, 0, len(planned))
 	for _, p := range planned {
 		run, ok := runners[p.ID]
-		if !ok {
+		// A producer that needs the base tree belongs to the comparison phase,
+		// which is the only place both trees exist.
+		if !ok || p.NeedsBase {
 			continue
 		}
 		checks = append(checks, Check{
@@ -1391,6 +1396,67 @@ func parseLine(text string) int {
 		return 0
 	}
 	return n
+}
+
+// runFlow follows transactions, locks and files through the functions of the
+// packages in scope and reports the ones that reach a return unreleased.
+//
+// It may examine only the directories the change touched, for the reason the
+// other directory-local checks may: the analysis reads one function at a time,
+// so a directory identical at both revisions yields the same findings at both.
+// What it could not follow is in the counts it returns, which the report
+// carries beside the findings.
+func (t *target) runFlow(ctx context.Context) (checkResult, error) {
+	patterns := t.flowPatterns()
+	if len(patterns) == 0 {
+		return checkResult{flow: &flow.Stats{}}, nil
+	}
+	result, err := flow.Analyze(ctx, t.root, patterns, tool.VerificationEnv(nil))
+	if err != nil {
+		return checkResult{}, err
+	}
+	out := make([]evidence.Evidence, 0, len(result.Findings))
+	for _, f := range result.Findings {
+		file := t.rel(f.File)
+		if t.exemptFiles[file] {
+			continue
+		}
+		e := t.newEvidence(policy.RuleObligationLeaked, "goharness", t.engine.Version,
+			evidence.SeverityWarning, file, f.Line, f.Column, f.Package, f.Message())
+		// The function and the kind name the finding; the return lines in the
+		// message move whenever the function above them is edited.
+		e.Identity = policy.RuleObligationLeaked + " " + f.Kind + " in " + f.Function
+		out = append(out, t.engine.Policy.Decorate(e))
+	}
+	return checkResult{evidence: out, flow: &result.Stats, unproducible: flowGap(result.Stats)}, nil
+}
+
+// flowGap is the obligation left open by a path analysis that was given
+// packages and followed paths in none of them. Counted as a pass, an analysis
+// that covered nothing reads exactly like one that found nothing.
+func flowGap(stats flow.Stats) []admission.Unproducible {
+	if stats.Packages > 0 || stats.Skipped == 0 {
+		return nil
+	}
+	return []admission.Unproducible{{
+		Kind: admission.KindResourceFlow,
+		Reason: fmt.Sprintf("the path analysis could type-check none of the %d package(s) it was given, "+
+			"so no path was followed", stats.Skipped),
+		Remedy: "make the packages compile; the compile check names what is wrong",
+	}}
+}
+
+// flowPatterns names the packages the path analysis loads: the ones in scope,
+// narrowed to the directories the change touched where narrowing applies.
+func (t *target) flowPatterns() []string {
+	local := dirSet(t.localFor(false))
+	var pkgs []string
+	for _, pkgPath := range t.packages {
+		if local == nil || local[t.packageDir(pkgPath)] {
+			pkgs = append(pkgs, pkgPath)
+		}
+	}
+	return t.graph.PatternsFor(pkgs)
 }
 
 // close releases the tree. A target is built by a run and closed by the same

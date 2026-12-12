@@ -131,6 +131,7 @@ func Registry() []Rule {
 	rules = append(rules, testEffectivenessRules()...)
 	rules = append(rules, golangciRules()...)
 	rules = append(rules, riskRules()...)
+	rules = append(rules, behaviourRules()...)
 	rules = append(rules, UberRules()...)
 	sortRules(rules)
 	return rules
@@ -162,6 +163,7 @@ func MandatoryRuleIDs() []string {
 		RulePolicyGrant,
 		RuleCommentEmDash,
 		RuleCompile,
+		RuleRequirementEdited,
 	}
 }
 

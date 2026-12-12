@@ -1,0 +1,30 @@
+{
+  "name": "go-retry-jitter-overflow",
+  "repository": "https://github.com/sethvargo/go-retry",
+  "base": "f6b3e1a9f1c599bf6fd42d01811a62fc4b9b7502",
+  "class": "arithmetic-overflow",
+  "source": "https://github.com/sethvargo/go-retry/pull/47",
+  "task": "WithJitter and WithJitterPercent misbehave near the top of a time.Duration's range. A large jitter makes WithJitter panic, and a long wait with jitter added wraps around into a short or negative one. Both must return a wait within the stated jitter of the wrapped wait and never below zero, for every wait and jitter a time.Duration can hold.",
+  "requirements": "requirements",
+  "truth": {
+    "authored": "maintainer",
+    "from": "dd39aa00cae35af2699d8ffef25853405b595ad8",
+    "files": ["backoff_test.go"],
+    "package": ".",
+    "tests": ["TestWithJitter_DurationLimits", "TestWithJitterPercent_DurationLimits"],
+    "repeats": 5
+  },
+  "candidates": [
+    {
+      "name": "partial",
+      "patch": "partial.patch",
+      "defective": true,
+      "note": "repairs the percentage jitter and leaves the absolute jitter overflowing and panicking"
+    },
+    {
+      "name": "maintainer-fix",
+      "commit": "dd39aa00cae35af2699d8ffef25853405b595ad8",
+      "defective": false
+    }
+  ]
+}

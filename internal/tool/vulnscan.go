@@ -72,6 +72,10 @@ type VulnFinding struct {
 	// Sites are the places in the scanned module the vulnerable code is reached
 	// from, sorted by file then line and without repeats.
 	Sites []VulnSite
+	// Platforms are the GOOS values the vulnerability exists on, from its
+	// entry; empty means every platform. A source scan reports it whatever
+	// the platform, because source can be built for any of them.
+	Platforms []string
 }
 
 // VulnSite is one position in the scanned module that reaches vulnerable code.
@@ -82,8 +86,16 @@ type VulnSite struct {
 
 type vulnMessage struct {
 	OSV *struct {
-		ID      string `json:"id"`
-		Summary string `json:"summary"`
+		ID       string `json:"id"`
+		Summary  string `json:"summary"`
+		Affected []struct {
+			Ecosystem struct {
+				Imports []struct {
+					Path string   `json:"path"`
+					GOOS []string `json:"goos"`
+				} `json:"imports"`
+			} `json:"ecosystem_specific"`
+		} `json:"affected"`
 	} `json:"osv"`
 	Finding *struct {
 		OSV          string      `json:"osv"`
@@ -162,6 +174,7 @@ func isVulnerabilitiesFound(err error) bool {
 func parseVulnStream(stdout string) ([]VulnFinding, error) {
 	dec := jsontext.NewDecoder(strings.NewReader(stdout))
 	summaries := map[string]string{}
+	platforms := map[string][]string{}
 	grouped := map[string]*VulnFinding{}
 	for {
 		var msg vulnMessage
@@ -173,6 +186,11 @@ func parseVulnStream(stdout string) ([]VulnFinding, error) {
 		}
 		if msg.OSV != nil {
 			summaries[msg.OSV.ID] = msg.OSV.Summary
+			for _, affected := range msg.OSV.Affected {
+				for _, imp := range affected.Ecosystem.Imports {
+					platforms[msg.OSV.ID+"\x00"+imp.Path] = imp.GOOS
+				}
+			}
 		}
 		if msg.Finding == nil || len(msg.Finding.Trace) == 0 || msg.Finding.Trace[0].Function == "" {
 			continue
@@ -198,6 +216,7 @@ func parseVulnStream(stdout string) ([]VulnFinding, error) {
 	for _, key := range slices.Sorted(maps.Keys(grouped)) {
 		finding := *grouped[key]
 		finding.Summary = summaries[finding.OSV]
+		finding.Platforms = slices.Sorted(slices.Values(platforms[finding.OSV+"\x00"+finding.Package]))
 		slices.SortFunc(finding.Sites, func(a, b VulnSite) int {
 			return cmp.Or(strings.Compare(a.File, b.File), cmp.Compare(a.Line, b.Line))
 		})

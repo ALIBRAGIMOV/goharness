@@ -10,9 +10,10 @@ metadata:
 goharness decides whether a Go change may be admitted. It runs the toolchain
 (gofmt, goimports, vet, go fix, go mod tidy), golangci-lint at a pinned
 version, the tests under the race detector with goroutine-leak detection,
-benchmarks and mutation testing where they apply, native checks, and a
-vulnerability scan when dependencies moved, then compares head against the
-base revision. The verdict rests on evidence, never on a narrative:
+benchmarks and mutation testing where they apply, native checks, a
+vulnerability scan when dependencies moved, and every protected behavioural
+requirement the change reaches, then compares head against the base
+revision. The verdict rests on evidence, never on a narrative:
 
 | exit | verdict      | meaning                                                  |
 |------|--------------|----------------------------------------------------------|
@@ -243,6 +244,7 @@ document; open the rest only for a field it does not carry:
 jq '{verdict, sufficientForCompletion,
      claims: [.claims[] | select(.state == "FAIL" or .state == "INCONCLUSIVE")
               | {dimension, state, reason}],
+     behaviour: {statement: .behaviour.statement, failures: .behaviour.failures},
      unproducible, failures,
      blocking: [.evidence[] | select(.blocking) | {ruleId, file, line, message, fix}]}' report.json
 ```
@@ -252,11 +254,18 @@ Work the document in this order and no other.
 1. `verdict`, `exitCode`, `sufficientForCompletion`.
 2. `claims[]`: `state` is PASS, FAIL or INCONCLUSIVE. FAIL: fix the code.
    INCONCLUSIVE: produce the evidence named in `missingEvidence`.
-3. `unproducible[]`: why an obligation could not be discharged, each with the
+3. `behaviour.failures[]`: a protected requirement your change breaks. Each
+   record stands alone: `statement` is what must hold, `observed` is what
+   happened instead, `input` is the generated input when there is one,
+   `base.outcome` says whether the base revision already failed,
+   `repair.scope` is where to look, and `replay[0]` is the command that
+   shows it again. `behaviour.statement` says what the verdict rests on,
+   and says so when no requirement was supplied at all.
+4. `unproducible[]`: why an obligation could not be discharged, each with the
    `remedy` that would produce it.
-4. `failures[]`: a tool that could not run, with a `hint`. A failure is a
+5. `failures[]`: a tool that could not run, with a `hint`. A failure is a
    statement about the environment, never about the code.
-5. `evidence[]`: already in consequence order (silent-loss, unsafe-behavior,
+6. `evidence[]`: already in consequence order (silent-loss, unsafe-behavior,
    structural, hygiene). Work it in that order, never by count.
    - `blocking: true` stops admission. `false` is advisory or pre-existing
      debt and does not have to be fixed for this change.
@@ -273,7 +282,7 @@ Work the document in this order and no other.
    - `fix.command`: the exact command that closes the row, when one exists.
    - `fingerprint`: stable across line moves; `goharness explain FINGERPRINT
      --report report.json` explains that one row.
-6. `summary` and `coverage`: the totals of the whole run and what it left
+7. `summary` and `coverage`: the totals of the whole run and what it left
    out. `evidenceScope` names the view (`diff` by default) and
    `evidenceOmitted` counts the rows it withheld. No view ever withholds a
    blocking row, so a short list is never a reason to doubt the verdict.
@@ -294,6 +303,14 @@ understand.
 - A failing test row names the test and its package; run that test alone
   with `-count=3` before deciding it is flaky. A flaky test is reported
   INCONCLUSIVE, not REJECTED; make it deterministic.
+- A broken requirement (GH-REQ-001): read its record, repair the code in
+  `repair.scope`, and run `goharness replay --requirement ID report.json`
+  until it prints PASSES. It runs one evaluator, not the gate, so it is the
+  short loop; the gate is still what finishes the task. Repair the class of
+  input, not the recorded value: the search runs again from the same seed
+  and finds the next one. `classification` says what kind of repair it is:
+  an assertion, a generated counterexample, a panic, a data race, a
+  deadlock, a timeout, or behaviour that moved under a refactor.
 - A goroutine-leak row (GH-LEAK-001) names the site where the goroutine was
   started and the functions it is parked in; give the goroutine a
   termination path visible at its launch site (a context, a stop channel,
@@ -308,6 +325,7 @@ understand.
 | nothing differs between base and worktree   | the gate saw no change; check the base, see above         |
 | the base revision could not be judged       | clear the `at the base revision` failure, then run again  |
 | an acceptance test did not pass             | make it pass; the entry and the test are not yours to cut |
+| a requirement could not be verified         | read its reason in `behaviour.requirements[]`; see below  |
 | the base holds this module elsewhere        | commit the move alone, then verify with `--base`          |
 | golangci-lint not provisioned or wrong hash | `goharness setup` (downloads once; needs the network)     |
 | no vulnerability snapshot                   | `goharness setup`, or `goharness tools update`            |
@@ -316,6 +334,15 @@ understand.
 | the worktree changed during the run         | stop editing while the gate runs, then verify again       |
 | the run hit its `--timeout`                 | raise it and say so; a timeout bounds cost, not quality   |
 | a tool crashed (`failures[]`)               | read the `hint`; this is never a code finding             |
+
+A requirement is unverifiable, not failed, when its evaluator could not
+decide: it does not build against your change (you removed or renamed what
+it calls: restore it), it is declared a fix and the base revision already
+passes it, it answers differently across runs with nothing steadier known,
+its bundle could not be read, or its process printed a pass the test
+framework did not report (code of yours ends the process or writes test
+output: remove that). None of these is repaired by editing the
+requirement.
 
 `goharness doctor` reports the environment, every pin, and the exact command
 that fixes each problem.
@@ -339,6 +366,13 @@ that fixes each problem.
   until it passes. Deleting the entry, the contract or the test changes
   nothing: an entry committed at the base revision stays in force, and a
   missing test is a test that did not pass.
+- **Never edit a protected requirement to pass it.** The files under
+  `.goharness/requirements` are judged from the base revision's copy, so an
+  edit changes nothing in this run and is reported as GH-REQ-002. Adding a
+  requirement is allowed; rewriting or removing one is its owner's decision.
+- **Never make code behave differently under test.** Asking
+  `testing.Testing`, looking up a test flag, or reading a verifier's
+  variable in production code is reported (GH-REQ-005).
 - **Never hide code**: a `Code generated` header on hand-written code is still
   judged (GH-POLICY-002), and choosing `--base` or `--evidence` to shrink
   what the report shows changes nothing about the verdict.
@@ -381,6 +415,7 @@ person and never by the change that needs it.
 ```
 goharness verify --agent              the gate; finish with this
 goharness verify --explain-plan       what the gate will ask for, and why
+goharness replay [--requirement ID] F run a report's behavioural failures again
 goharness fast                        loop aid; never sufficient
 goharness audit [--baseline]          whole repository at head; the ledger
 goharness explain ID | FP --report F  a rule, or one finding
@@ -390,4 +425,5 @@ goharness doctor                      environment, pins, cache, remedies
 goharness stats                       verdicts, first-pass rate, time so far
 goharness setup                       provision tools and the vuln database
 goharness help contract               the task contract format
+goharness help requirements           the form of a protected requirement
 ```

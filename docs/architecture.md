@@ -29,7 +29,12 @@ Changing a pin changes this document in the same commit.
   surface is small and stays that way.
 - Third-party dependencies, all three of them:
   - `golang.org/x/tools`: `go/packages` for the package graph, `imports` for
-    the goimports check in-process;
+    the goimports check in-process, and `go/ssa` for the path analysis. The
+    path analysis type-checks against the export data the go command writes,
+    so its reader has to know the format of every Go release the gate runs
+    with: go1.27.4 changed it, and v0.49.0 read nothing a newer toolchain
+    wrote. It is at a release that reads it, and an import it cannot decode
+    is a tool failure, never a package quietly left out;
   - `golang.org/x/sync`: `errgroup` and `semaphore` for bounded concurrency;
   - `golang.org/x/vuln`: the vulnerability scanner.
 - Everything else is the standard library. Diagnostics use `log/slog`; JSON
@@ -50,7 +55,11 @@ internal/admission   TaskContract, QualityClaim, RiskProfile, VerificationPlan, 
 internal/repo        repository discovery, git, worktree snapshots
 internal/change      base resolution, ChangeSet, hunks, package graph, affected scope
 internal/policy      rule registry (GH-*, GCL-*, UBER-*, GO-*), packs, exceptions, ledger
-internal/verify      pipeline engine, check scheduling, base/head orchestration
+internal/verify      pipeline engine, check scheduling, base/head orchestration,
+                     the judgement of requirements, replay, exploration, candidates
+internal/requirement protected requirements: directives, bundles, digests, drift
+internal/evaluate    builds and runs evaluators against one tree; observes, never judges
+internal/flow        SSA path analysis of transactions, locks and files
 internal/tool        external process runners: go, golangci-lint, the scanner
 internal/toolcache   content-addressed cache, checksummed downloads, vuln DB snapshots
 internal/leakcheck   the injected TestMain and the overlay that carries it
@@ -60,9 +69,30 @@ internal/report      text and JSON (goharness.report/v2) renderers, report diff
 internal/skill       the agent skill the binary ships and installs
 ```
 
+`benchmark/` is a separate command, not part of the gate: it runs cases
+against public repositories and compares arms, and nothing in `internal/`
+imports it.
+
 No `util`, `common`, `manager` or `service` packages. Interfaces exist only
 at the two test seams, process execution (`tool.Runner`) and git
 (`repo.Git`), and nowhere else.
+
+### Mechanism and judgement
+
+Behavioural verification is split along one line. `internal/evaluate` builds
+an evaluator from a bundle and one tree, runs it under a budget and says
+what happened: passed, failed, intermittent, skipped, absent, did not build,
+with the failure's class and the input that caused it. It does not know
+which tree is the candidate. `internal/verify` knows, and decides what the
+two observations of one evaluator mean for the change. The same mechanism
+therefore serves a verification, a replay, a search, a comparison of
+candidates and the mutants an evaluator is shown, and there is one place
+where a verdict is formed.
+
+Everything a search does is folded in a fixed order: outcomes come back in
+the order of the requirements, the jobs of an exploration are flattened into
+one bounded pool and folded by position, and the counterexample that is kept
+is the lowest seed's. Which process finished first never reaches a report.
 
 ## Verdict and exit codes
 
@@ -269,9 +299,12 @@ Verification commands never write inside the worktree:
 
 - every formatter and tidy check runs in diff or check mode, and `go fix`
   runs in `-json` mode;
-- temporary state (the embedded configuration, the base worktree, overlays)
-  lives under `os.MkdirTemp` and is removed on a context that cancellation
-  cannot reach;
+- temporary state (the embedded configuration, the base worktree, overlays,
+  evaluator binaries and the directories they run in) lives under
+  `os.MkdirTemp` and is removed on a context that cancellation cannot reach.
+  An evaluator runs in a scratch directory and not in the package it judges,
+  because the fuzzing engine writes a failing input below its working
+  directory;
 - the pipeline captures `git status --porcelain` before and after and goes
   INCONCLUSIVE if the two differ;
 - integration tests assert an unchanged status for every command, and the
@@ -286,7 +319,10 @@ Verification commands never write inside the worktree:
 
 `setup`, `tools update` and `skill install` are the only commands that reach
 the network or write outside a repository, and every download is checksum
-verified before it is trusted.
+verified before it is trusted. `explore --out` and `--corpus`, like
+`--report`, write where the caller points them and nowhere else; a
+verification reads nothing a search wrote until an owner puts it in a
+bundle.
 
 ## Self-admissibility
 

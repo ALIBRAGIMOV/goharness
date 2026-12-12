@@ -103,6 +103,47 @@ That output is from a run of the script, shortened to the lines that differ.
 
 ![A change that passes its tests is rejected, then admitted after the repair](docs/demo/demo.gif)
 
+## One more question: does it do the right thing?
+
+Everything a change is usually judged by, its tests and the lint it passes,
+was written by the author of the change. A protected requirement is a Go
+test the change could not have written the answer to:
+
+```go
+// Retry makes no further attempt once its context is cancelled.
+//
+//goharness:requirement RETRY-CANCEL-WAIT
+//goharness:change fix
+func TestRetryStopsWhenCancelledDuringWait(t *testing.T) { ... }
+```
+
+Commit it under `.goharness/requirements`, where the copy at the base
+revision is the one that judges, or keep it outside the workspace and pass
+`--requirements DIR`. The gate runs it against the change and against the
+base revision, and says what the change did to it:
+
+```console
+$ goharness verify --requirements ../held-out
+REJECTED  failing claims: requirements-compliance
+behaviour (depth standard): 2 protected requirement(s) exercised: 1 met, 1 violated, 0 unverifiable
+  met          RETRY-CANCEL-NOTIFY  fixed; observed, 3 run(s)
+  VIOLATED     RETRY-CANCEL-WAIT  Retry makes no further attempt once its context is cancelled, when ...
+      observed: cancel_test.go:66: iteration 1: the operation ran 2 times, want 1: it ran again after cancellation
+      failed 3 of 3 run(s) on the candidate; it fails at the base revision as well, so the defect predates the change and is not repaired (assertion)
+      repair:   retry.go
+      replay:   goharness replay --requirement RETRY-CANCEL-WAIT REPORT.json
+```
+
+That is a real run, on a public repository: an incomplete repair of a retry
+loop that the project's own tests pass and the previous release of this gate
+admitted. `goharness replay` runs the one failing evaluator again while you
+repair it. Fuzz functions work the same way, with the edges of their
+argument types replayed first and a seeded search after; a property over a
+declared finite domain is run on all of it. A met requirement is reported
+with how it is known, `observed`, `sampled` or `exhaustive`, and the bounds
+it was established within. [docs/behaviour.md](docs/behaviour.md) has all of
+it, and [benchmark/](benchmark/) has the cases and the measurements.
+
 ## Why it exists
 
 Real Go repositories fail in ways no single tool catches:
@@ -185,14 +226,25 @@ against an empty base, and everything in it is new.
   `goroutineleak` profile after the tests finish. A goroutine blocked on
   something that can never wake it is a leak, named by the site that started
   it. Nothing is vendored, nothing is installed.
+- **Protected behavioural requirements.** Evaluators the change could not
+  rewrite, compiled into the package they judge through a build overlay
+  with the change's own test files left out, run on the change and on the
+  base revision. A broken one comes back as a record you can replay.
 - **Mutation evidence.** goharness mutates the functions you changed in an
-  overlay and checks that a test notices. It is a bounded probe and says so:
-  at most sixteen mutants, spread across the changed packages, and one kill
-  discharges the obligation. The report states how many ran and in how many
-  packages a test noticed one, and names a package whose own tests noticed
-  nothing. Tests that execute code without observing it fail the gate. A
-  change with nothing to mutate is discharged with the count that says so,
-  never left INCONCLUSIVE with no remedy.
+  overlay and checks that a test notices: flipped comparisons, dropped
+  errors, a disabled error branch, a disabled cancellation check. By default
+  it is a bounded probe and says so: at most sixteen mutants, one kill
+  settles a package, and the report prints how many nobody ran.
+  `--depth deep` runs every mutant, in parallel, and adds failures injected
+  at boundaries: a call that fails, a response that is a 503, a delivery
+  that happens twice, a context that arrives cancelled. Tests that execute
+  code without observing it fail the gate. A change with nothing to mutate
+  is discharged with the count that says so, never left INCONCLUSIVE with no
+  remedy.
+- **Path analysis on SSA.** A transaction, a lock or a file that reaches a
+  return on some path neither released nor handed on is reported, from types
+  and control flow rather than from names. Advisory, and it counts what it
+  could not follow.
 - **Benchmark evidence** in the packages you edited, at base and head,
   interleaved so the machine's load cannot masquerade as a regression. A
   benchmark that fails at both revisions is skipped and reported; one your
@@ -337,10 +389,17 @@ IDs that blocked, the time; no file name, no message) so that
 none, and `goharness stats --clear` deletes them.
 
 **Does it check that the change does what was asked?**
-Only where you say what that is. By default the gate judges whether a change
-is safe to admit, not whether it is the right change. Name the tests that
-define done under `acceptance:` in `goharness.task.yaml`, and the task is not
-complete until each of them has run and passed.
+Only where you say what that is, and it tells you when you have not: a run
+with no protected requirement says its verdict rests on the repository's own
+tests. Name the tests that define done under `acceptance:` in
+`goharness.task.yaml`, and the task is not complete until each has run and
+passed. For an answer the author of the change did not choose, write a
+protected requirement.
+
+**Does a passing requirement prove the code correct?**
+No. It establishes what its bounds say: these runs, these generated inputs,
+or every input of the finite domain you declared. The report carries the
+bounds beside each one, and nothing here is a proof about a program.
 
 **Is it deterministic?**
 Two runs over one tree produce byte-identical reports, and CI asserts it on
@@ -371,7 +430,9 @@ violations in its own code.
 - [docs/toolchain.md](docs/toolchain.md): provisioning, checksums, the cache, the offline vulnerability database
 - [docs/agent-contract.md](docs/agent-contract.md): the agent skill and the instruction-file fragment
 - [docs/adopting-alongside-golangci.md](docs/adopting-alongside-golangci.md): adopting the gate in a repository that already runs golangci-lint
+- [docs/behaviour.md](docs/behaviour.md): protected requirements, evaluators, the failure record and replay, depth and assurance, mutation and faults, path analysis
 - [docs/threat-model.md](docs/threat-model.md): the routes to an unearned ADMITTED, the mechanism closing each, and the test that pins it
+- [benchmark/README.md](benchmark/README.md): the cases on public repositories, the three arms, and what was measured
 - [docs/releases/](docs/releases/): what each release changed
 
 ## License

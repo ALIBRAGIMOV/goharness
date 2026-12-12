@@ -349,3 +349,22 @@ func writeContract(t *testing.T, dir, body string) {
 func writeFile(path, body string) error {
 	return os.WriteFile(path, []byte(body), 0o600)
 }
+
+// TestAnObligationClaimsOnlyTheBasisItIsListedFor holds the default the basis
+// table rests on: a kind is heuristic unless it is listed for more, so a new
+// obligation that nobody classified cannot claim to have been observed.
+func TestAnObligationClaimsOnlyTheBasisItIsListedFor(t *testing.T) {
+	t.Parallel()
+	cases := map[admission.EvidenceKind]admission.Basis{
+		admission.KindRequirements:         admission.BasisObserved,
+		admission.KindResourceFlow:         admission.BasisInferred,
+		admission.KindPolicyGuard:          admission.BasisRecorded,
+		admission.KindHygieneScan:          admission.BasisHeuristic,
+		admission.EvidenceKind("new-kind"): admission.BasisHeuristic,
+	}
+	for kind, want := range cases {
+		if got := admission.BasisOf(kind); got != want {
+			t.Errorf("BasisOf(%s) = %q, want %q", kind, got, want)
+		}
+	}
+}

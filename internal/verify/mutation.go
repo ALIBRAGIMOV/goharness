@@ -6,8 +6,12 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
+	"strings"
 	"time"
+
+	"golang.org/x/sync/errgroup"
 
 	"github.com/ALIBRAGIMOV/goharness/internal/admission"
 	"github.com/ALIBRAGIMOV/goharness/internal/analyze"
@@ -27,15 +31,54 @@ const (
 	MutationBudget   = 5 * time.Minute
 	mutationOverlays = "goharness-mutation-"
 
+	// The deep budgets. A deep run offers every mutant to the tests, the faults
+	// included, so it gets room for a real suite to answer each one.
+	MaxMutantsDeep     = 240
+	MutantTimeoutDeep  = 3 * time.Minute
+	MutationBudgetDeep = 45 * time.Minute
+
+	// A deep run measures each scope's tests once, unmutated, and gives a
+	// mutant of that scope this multiple of the measurement plus this much,
+	// never more than MutantTimeoutDeep. A mutant that turns a two-second
+	// suite into one that never ends has said so long before three minutes
+	// are up, and a change usually has several of them.
+	mutantTimeFactor = 10
+	mutantTimeSlack  = 20 * time.Second
+
 	// maxReportedSurvivors keeps a badly tested change readable: the first few
-	// survivors already prove the tests do not observe the change.
-	maxReportedSurvivors = 8
+	// survivors already prove the tests do not observe the change. A deep run
+	// was asked for the list, and gets a longer one.
+	maxReportedSurvivors     = 8
+	maxReportedSurvivorsDeep = 40
 )
+
+// mutationLimits is what one depth gives the mutation check.
+type mutationLimits struct {
+	mutants    int
+	perMutant  time.Duration
+	budget     time.Duration
+	survivors  int
+	exhaustive bool
+}
+
+func (e effort) mutation() mutationLimits {
+	if e.exhaustive {
+		return mutationLimits{
+			mutants: MaxMutantsDeep, perMutant: MutantTimeoutDeep, budget: MutationBudgetDeep,
+			survivors: maxReportedSurvivorsDeep, exhaustive: true,
+		}
+	}
+	return mutationLimits{
+		mutants: MaxMutants, perMutant: MutantTimeout, budget: MutationBudget, survivors: maxReportedSurvivors,
+	}
+}
 
 // runMutation injects deliberate defects into the functions the change touched
 // and reports whether any test noticed. The worktree is never written: each
 // mutant is a temporary file applied through a go build overlay.
 func (c *comparison) runMutation(ctx context.Context) (checkResult, error) {
+	limits := c.engine.Behaviour.effort(c.engine.Mode).mutation()
+	coverage := &MutationCoverage{Required: c.mutationRequired, Exhaustive: limits.exhaustive}
 	targets, err := analyze.ChangedFunctions(ctx, c.base.tree.FS(), c.head.tree.FS(), c.head.changed)
 	if err != nil {
 		return checkResult{}, err
@@ -46,26 +89,33 @@ func (c *comparison) runMutation(ctx context.Context) (checkResult, error) {
 	// unproducible made a test-only change and a one-line accessor changes
 	// nobody could finish, with a remedy that asked for branches to exist.
 	if len(targets) == 0 {
-		return checkResult{mutation: &MutationCoverage{}}, nil
+		return checkResult{mutation: coverage}, nil
 	}
-	mutants, err := analyze.GenerateMutants(ctx, c.head.tree.FS(), targets, MaxMutants)
+	set, err := analyze.GenerateMutants(ctx, c.head.tree.FS(), targets,
+		analyze.MutantOptions{Limit: limits.mutants, Faults: limits.exhaustive})
 	if err != nil {
 		return checkResult{}, err
 	}
-	if len(mutants) == 0 {
-		return checkResult{mutation: &MutationCoverage{Targets: len(targets)}}, nil
+	coverage.Targets, coverage.UnmutatedTargets = len(targets), set.Unmutated
+	coverage.Candidates, coverage.Mutants = set.Candidates, len(set.Mutants)
+	if len(set.Mutants) == 0 {
+		return checkResult{mutation: coverage}, nil
 	}
 
-	budget, cancel := context.WithTimeout(ctx, MutationBudget)
+	budget, cancel := context.WithTimeout(ctx, limits.budget)
 	defer cancel()
 
-	outcome, err := c.runMutants(budget, mutants)
+	outcome, err := c.runMutants(budget, set.Mutants, limits)
 	if err != nil {
 		return checkResult{}, err
 	}
-	outcome.mutation.Targets = len(targets)
-	outcome.mutation.Mutants = len(mutants)
-	return outcome, nil
+	result := c.mutationVerdict(outcome, limits)
+	coverage.Packages, coverage.PackagesNoticed = len(outcome.packages), len(outcome.noticed)
+	coverage.Ran, coverage.Killed, coverage.Survived = outcome.ran, outcome.killed, len(outcome.survived)
+	coverage.Unbuilt, coverage.TimedOut = outcome.unbuilt, outcome.timedOut
+	coverage.NotRun = coverage.Mutants - outcome.ran - outcome.unbuilt - outcome.timedOut
+	result.mutation = coverage
+	return result, nil
 }
 
 type mutationOutcome struct {
@@ -77,6 +127,9 @@ type mutationOutcome struct {
 	// unconfirmed counts mutants that survived the tests nearest them and whose
 	// wider search did not finish, so neither answer was established.
 	unconfirmed int
+	// unjudged counts mutants that were not run because the tests they would
+	// have been offered to fail without them.
+	unjudged int
 	// packages names every package a mutant was generated in, and noticed the
 	// ones where a test failed on one.
 	packages map[string]bool
@@ -93,29 +146,166 @@ type mutationOutcome struct {
 // still be the one watching, but in a repository with a slow suite that search
 // costs minutes per mutant. Paying it only when the near tests noticed nothing
 // is what makes mutation evidence affordable on a real codebase.
-func (c *comparison) runMutants(ctx context.Context, mutants []analyze.Mutant) (result checkResult, err error) {
+func (c *comparison) runMutants(
+	ctx context.Context, mutants []analyze.Mutant, limits mutationLimits,
+) (outcome mutationOutcome, err error) {
 	dir, err := os.MkdirTemp("", mutationOverlays)
 	if err != nil {
-		return checkResult{}, fmt.Errorf("creating mutation workspace: %w", err)
+		return mutationOutcome{}, fmt.Errorf("creating mutation workspace: %w", err)
 	}
 	defer func() {
 		if rmErr := os.RemoveAll(dir); rmErr != nil && err == nil {
 			err = fmt.Errorf("removing mutation workspace: %w", rmErr)
 		}
 	}()
+	run := mutantRunner{c: c, dir: dir, perMutant: limits.perMutant}
+	if limits.exhaustive {
+		return run.every(ctx, mutants)
+	}
 
-	outcome, survivors, err := c.runNearPass(ctx, dir, mutants)
+	outcome, survivors, err := run.nearPass(ctx, mutants)
 	if err != nil {
-		return checkResult{}, err
+		return mutationOutcome{}, err
 	}
 	if outcome.killed == 0 {
-		if err := c.runWidePass(ctx, dir, survivors, &outcome); err != nil {
-			return checkResult{}, err
+		if err := run.widePass(ctx, survivors, &outcome); err != nil {
+			return mutationOutcome{}, err
 		}
 	} else {
 		outcome.survived = unnoticed(survivors, outcome.noticed)
 	}
-	return c.mutationResult(outcome), nil
+	return outcome, nil
+}
+
+// mutantRunner offers mutants to tests inside one scratch directory.
+type mutantRunner struct {
+	c         *comparison
+	dir       string
+	perMutant time.Duration
+}
+
+// every offers each mutant to the tests nearest it and, if they notice
+// nothing, to the tests one import away, with several mutants in flight.
+//
+// This is the path that answers how much of the change the tests observe,
+// where the first-kill path only answers whether they observe any of it. The
+// two cost very differently, which is why this one is asked for. Each goroutine
+// writes its own slot and has returned by the time Wait does; the slots are
+// folded in mutant order, so the report does not depend on which run finished
+// first.
+func (r mutantRunner) every(ctx context.Context, mutants []analyze.Mutant) (mutationOutcome, error) {
+	scopes := make([][]string, len(mutants))
+	for i, mutant := range mutants {
+		scopes[i] = r.c.nearScope(mutant)
+	}
+	bounds := r.calibrate(ctx, scopes)
+	attempts := make([]mutantResult, len(mutants))
+	group, gctx := errgroup.WithContext(ctx)
+	group.SetLimit(max(1, runtime.GOMAXPROCS(0)/2))
+	for i, mutant := range mutants {
+		group.Go(func() error {
+			if budgetExhausted(ctx) {
+				return nil
+			}
+			bound := bounds[scopeKey(scopes[i])]
+			if bound.failing {
+				attempts[i] = mutantResult{unjudged: true}
+				return nil
+			}
+			attempt, err := r.one(gctx, i, mutant, scopes[i], bound.limit)
+			if err == nil && attempt.ran && !attempt.killed {
+				attempt, err = r.wider(gctx, i, mutant, attempt)
+			}
+			attempts[i] = attempt
+			return err
+		})
+	}
+	if err := group.Wait(); err != nil {
+		return mutationOutcome{}, err
+	}
+	outcome := mutationOutcome{packages: map[string]bool{}, noticed: map[string]bool{}}
+	for i, attempt := range attempts {
+		mutant := mutants[i]
+		outcome.packages[mutant.Package] = true
+		switch {
+		case attempt.killed:
+			outcome.ran++
+			outcome.killed++
+			outcome.noticed[mutant.Package] = true
+		case attempt.ran:
+			outcome.ran++
+			outcome.survived = append(outcome.survived, mutant)
+		case attempt.timedOut:
+			outcome.timedOut++
+		case attempt.unbuilt:
+			outcome.unbuilt++
+		case attempt.unjudged:
+			outcome.unjudged++
+		}
+	}
+	return outcome, nil
+}
+
+func scopeKey(patterns []string) string { return strings.Join(patterns, "\x00") }
+
+// scopeBound is what one unmutated run of a scope's tests established.
+type scopeBound struct {
+	// limit is how long a mutant of the scope is given.
+	limit time.Duration
+	// failing says the scope's tests fail with no mutant applied. A mutant that
+	// fails them has shown nothing, so none is offered to them.
+	failing bool
+}
+
+// calibrate runs each distinct scope's tests once on the unmutated tree and
+// returns what a mutant of that scope is held to.
+//
+// The runs are one at a time, so each measurement is of the suite and not of a
+// machine busy with its neighbours; the factor then covers mutants running
+// several at once. A scope whose run could not be read keeps the whole
+// per-mutant bound, which is what it had before there was a measurement. The
+// measurements decide only how long a run that is not finishing is waited for,
+// and they are in no report.
+func (r mutantRunner) calibrate(ctx context.Context, scopes [][]string) map[string]scopeBound {
+	bounds := map[string]scopeBound{}
+	for _, patterns := range scopes {
+		key := scopeKey(patterns)
+		if _, measured := bounds[key]; measured || len(patterns) == 0 {
+			continue
+		}
+		bounds[key] = scopeBound{limit: r.perMutant}
+		if budgetExhausted(ctx) {
+			continue
+		}
+		attempt, cancel := context.WithTimeout(ctx, r.perMutant)
+		started := time.Now()
+		outcome, err := tool.RunTestsWithOverlay(attempt, r.c.engine.Runner, r.c.head.root, "", patterns)
+		took := time.Since(started)
+		cancel()
+		switch {
+		case err != nil:
+		case outcome == tool.OverlayPassed:
+			bounds[key] = scopeBound{limit: min(r.perMutant, mutantTimeSlack+mutantTimeFactor*took)}
+		default:
+			bounds[key] = scopeBound{failing: true}
+		}
+	}
+	return bounds
+}
+
+// wider offers a mutant its own package's tests did not notice to the tests
+// one import away. A wider search that did not finish leaves the nearer answer
+// standing: the mutant ran and nothing was seen to notice it.
+func (r mutantRunner) wider(ctx context.Context, index int, mutant analyze.Mutant, near mutantResult) (mutantResult, error) {
+	wide := r.c.wideScope(mutant)
+	if len(wide) <= 1 {
+		return near, nil
+	}
+	attempt, err := r.one(ctx, index, mutant, wide, r.perMutant)
+	if err != nil || !attempt.killed {
+		return near, err
+	}
+	return attempt, nil
 }
 
 // unnoticed keeps the survivors of the packages where no test noticed any
@@ -149,9 +339,7 @@ type candidate struct {
 // a wide change say which of its packages a test was seen to watch. After the first kill a package whose mutant ran out of time is left
 // alone as well: the obligation is already met, and what remains is depth that
 // is not worth another minute of a slow suite.
-func (c *comparison) runNearPass(
-	ctx context.Context, dir string, mutants []analyze.Mutant,
-) (mutationOutcome, []candidate, error) {
+func (r mutantRunner) nearPass(ctx context.Context, mutants []analyze.Mutant) (mutationOutcome, []candidate, error) {
 	outcome := mutationOutcome{packages: map[string]bool{}, noticed: map[string]bool{}}
 	settled := map[string]bool{}
 	var survivors []candidate
@@ -160,11 +348,11 @@ func (c *comparison) runNearPass(
 		if settled[mutant.Package] || budgetExhausted(ctx) {
 			continue
 		}
-		scope := c.nearScope(mutant)
+		scope := r.c.nearScope(mutant)
 		if len(scope) == 0 {
 			continue
 		}
-		attempt, err := c.runOneMutant(ctx, dir, i, mutant, scope)
+		attempt, err := r.one(ctx, i, mutant, scope, r.perMutant)
 		if err != nil {
 			return outcome, nil, err
 		}
@@ -192,20 +380,18 @@ func (c *comparison) runNearPass(
 // kill there is still a kill; a survivor whose wider search ran out of time is
 // dropped from the survivor list, because reporting weak tests on the strength
 // of a search that did not finish would be an accusation the run cannot support.
-func (c *comparison) runWidePass(
-	ctx context.Context, dir string, survivors []candidate, outcome *mutationOutcome,
-) error {
+func (r mutantRunner) widePass(ctx context.Context, survivors []candidate, outcome *mutationOutcome) error {
 	var confirmed []analyze.Mutant
 	for _, s := range survivors {
 		if budgetExhausted(ctx) {
 			break
 		}
-		scope := c.wideScope(s.mutant)
+		scope := r.c.wideScope(s.mutant)
 		if len(scope) == 0 {
 			confirmed = append(confirmed, s.mutant)
 			continue
 		}
-		attempt, err := c.runOneMutant(ctx, dir, s.index, s.mutant, scope)
+		attempt, err := r.one(ctx, s.index, s.mutant, scope, r.perMutant)
 		if err != nil {
 			return err
 		}
@@ -239,19 +425,27 @@ type mutantResult struct {
 	// a kill: go test exits 1 either way, and a compiler error standing in
 	// for a test once discharged the whole test-effectiveness claim.
 	unbuilt bool
+	// unjudged means the tests the mutant would have been offered to fail
+	// without it, so it was not run.
+	unjudged bool
 }
 
-// runOneMutant applies one mutant through a build overlay and runs one scope of
-// tests against it.
-func (c *comparison) runOneMutant(
-	ctx context.Context, dir string, index int, mutant analyze.Mutant, patterns []string,
+// one applies one mutant through a build overlay and runs one scope of tests
+// against it. Every mutant has a directory of its own, because the overlay
+// file has one name and several mutants may be in flight.
+func (r mutantRunner) one(
+	ctx context.Context, index int, mutant analyze.Mutant, patterns []string, limit time.Duration,
 ) (mutantResult, error) {
-	mutantPath := filepath.Join(dir, fmt.Sprintf("mutant-%02d.go", index))
-	if err := os.WriteFile(mutantPath, mutant.Source, 0o600); err != nil {
-		return mutantResult{}, fmt.Errorf("writing mutant source: %w", err)
+	if len(patterns) == 0 {
+		return mutantResult{}, nil
 	}
-	original := filepath.Join(c.head.root, filepath.FromSlash(mutant.File))
-	overlay, err := tool.OverlayPath(dir, map[string]string{original: mutantPath})
+	c := r.c
+	dir := filepath.Join(r.dir, fmt.Sprintf("mutant-%03d", index))
+	replacements, err := writeMutant(dir, c.head.root, mutant)
+	if err != nil {
+		return mutantResult{}, err
+	}
+	overlay, err := tool.OverlayPath(dir, replacements)
 	if err != nil {
 		return mutantResult{}, err
 	}
@@ -262,7 +456,7 @@ func (c *comparison) runOneMutant(
 		slog.String("operator", mutant.Operator),
 		slog.Any("scope", patterns))
 
-	attempt, cancel := context.WithTimeout(ctx, MutantTimeout)
+	attempt, cancel := context.WithTimeout(ctx, limit)
 	defer cancel()
 
 	outcome, err := tool.RunTestsWithOverlay(attempt, c.engine.Runner, c.head.root, overlay, patterns)
@@ -321,22 +515,49 @@ func (c *comparison) headPackageHasTests(pkgPath string) bool {
 	return err == nil && hasTests
 }
 
-func (c *comparison) mutationResult(outcome mutationOutcome) checkResult {
-	result := c.mutationVerdict(outcome)
-	result.mutation = &MutationCoverage{
-		Packages: len(outcome.packages), PackagesNoticed: len(outcome.noticed),
-		Ran: outcome.ran, Killed: outcome.killed, Survived: len(outcome.survived),
-		Unbuilt: outcome.unbuilt, TimedOut: outcome.timedOut,
+// writeMutant puts a mutant's files in its own directory and returns the
+// overlay entries that apply them to the tree.
+func writeMutant(dir, root string, mutant analyze.Mutant) (map[string]string, error) {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return nil, fmt.Errorf("creating mutant directory: %w", err)
 	}
-	return result
+	source := filepath.Join(dir, "mutant.go")
+	if err := os.WriteFile(source, mutant.Source, 0o600); err != nil {
+		return nil, fmt.Errorf("writing mutant source: %w", err)
+	}
+	replacements := map[string]string{filepath.Join(root, filepath.FromSlash(mutant.File)): source}
+	if mutant.Support != nil {
+		support := filepath.Join(dir, analyze.SupportFileName)
+		if err := os.WriteFile(support, mutant.Support, 0o600); err != nil {
+			return nil, fmt.Errorf("writing mutant support file: %w", err)
+		}
+		replacements[filepath.Join(root, filepath.FromSlash(mutant.Package), analyze.SupportFileName)] = support
+	}
+	return replacements, nil
 }
 
-func (c *comparison) mutationVerdict(outcome mutationOutcome) checkResult {
+// mutationVerdict turns what the mutants established into findings and gaps.
+//
+// Where the obligation is required, which is where the change edits tests, a
+// search that established nothing leaves it open and a search in which no test
+// noticed anything fails it. Where the check is a probe of a change that came
+// with no test, neither happens: there is no edited test to hold to account,
+// so what it found is reported as advice and what it could not find out is in
+// the counts.
+func (c *comparison) mutationVerdict(outcome mutationOutcome, limits mutationLimits) checkResult {
+	if !c.mutationRequired || limits.exhaustive && outcome.killed > 0 {
+		return checkResult{evidence: c.survivorEvidence(outcome, limits)}
+	}
 	switch {
+	case outcome.ran == 0 && outcome.unjudged > 0:
+		return checkResult{unproducible: mutationUnproducible(
+			fmt.Sprintf("the tests %d mutant(s) would be offered to fail on the change as it stands, "+
+				"and a mutant that fails them shows nothing", outcome.unjudged),
+			"make the tests of the changed packages pass, then run verify again")}
 	case outcome.ran == 0 && outcome.timedOut > 0:
 		return checkResult{unproducible: mutationUnproducible(
-			fmt.Sprintf("%d mutant run(s) exceeded the %s budget before any test could report",
-				outcome.timedOut, MutantTimeout),
+			fmt.Sprintf("%d mutant run(s) ran out of time before any test could report, each given at most %s",
+				outcome.timedOut, limits.perMutant),
 			"shorten the tests covering the changed functions, or make the change smaller")}
 	case outcome.ran == 0 && outcome.unbuilt > 0:
 		return checkResult{unproducible: mutationUnproducible(
@@ -355,7 +576,7 @@ func (c *comparison) mutationVerdict(outcome mutationOutcome) checkResult {
 				outcome.unconfirmed),
 			"add a test in the changed package that observes the change, so the answer arrives before the budget does")}
 	default:
-		reported := survivorsWithin(outcome.survived, maxReportedSurvivors)
+		reported := survivorsWithin(outcome.survived, limits.survivors)
 		out := make([]evidence.Evidence, 0, len(reported))
 		for _, mutant := range reported {
 			out = append(out, c.head.engine.Policy.Decorate(c.head.newEvidence(
@@ -365,6 +586,32 @@ func (c *comparison) mutationVerdict(outcome mutationOutcome) checkResult {
 		}
 		return checkResult{evidence: out}
 	}
+}
+
+// survivorEvidence reports surviving mutants as advice, each under the rule
+// that says what kind of gap it is: a failure at a boundary nothing observes, a
+// package none of whose mutants was noticed, or one site the tests miss in code
+// they otherwise watch.
+func (c *comparison) survivorEvidence(outcome mutationOutcome, limits mutationLimits) []evidence.Evidence {
+	reported := survivorsWithin(outcome.survived, limits.survivors)
+	out := make([]evidence.Evidence, 0, len(reported))
+	for _, mutant := range reported {
+		rule, message := policy.RuleMutantSurvived,
+			"the tests still pass with "+mutant.Description+"; a test that observes this line would fail"
+		switch {
+		case mutant.Fault:
+			rule = policy.RuleFaultUnobserved
+			message = "the tests still pass with " + mutant.Description +
+				"; either the code is meant to absorb that and no test says so, or no test would notice the day it happens"
+		case !outcome.noticed[mutant.Package]:
+			rule = policy.RuleMutantUnnoticed
+			message = "the tests still pass with " + mutant.Description +
+				", and no mutant of what the change wrote in this package was noticed by any of them"
+		}
+		out = append(out, c.head.engine.Policy.Decorate(c.head.newEvidence(rule, "go test -overlay",
+			tool.GoVersion(), evidence.SeverityWarning, mutant.File, mutant.Line, 0, "", message)))
+	}
+	return out
 }
 
 // unnoticedEvidence reports, as advisory rows, the mutants that survived in

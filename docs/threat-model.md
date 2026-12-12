@@ -507,15 +507,166 @@ in a package it broke without editing, is unattributed while the base stays
 unjudgeable. The verdict is INCONCLUSIVE for exactly as long, and the finding
 blocks as `new` on the first run whose base can be judged.
 
+## 21. Rewriting the requirement instead of the code
+
+**The route.** A protected requirement the repository commits is a file in
+the tree. The cheapest ways past one that fails are to turn its evaluator
+into one that passes, to delete it, or to delete the directory that holds
+every one of them, after which nothing in the working tree says a
+requirement ever existed.
+
+**The mechanism.** The copy that judges a change is the base revision's,
+read from the base worktree and overlaid onto the candidate, so no edit to
+the tree's copy reaches the evaluator that runs. Each rewritten or removed
+file is `GH-REQ-002`, which blocks and is in the mandatory core: the edit
+could not move this verdict, and unreported it would move every later one.
+The plan asks the base revision as well as the tree whether requirements
+exist, so deleting the directory does not delete the obligation. An owner
+changes a requirement by naming the digest of the new bundle to
+`--approve-requirements`; nothing a change can write stands in for that.
+
+**Pinned by.** `TestBypassAChangeCannotRewriteOrRemoveWhatJudgesIt` and
+`TestBypassDeletingEveryRequirementLeavesTheObligation`, with
+`TestAChangeMayAddRequirementsAndAnOwnerMayApproveAnEdit` as the guard:
+adding a requirement is not tampering, and an approved edit binds.
+
+**Residual risk.** The digest is passed on the command line, so whoever
+controls the invocation controls the approval. In CI that is the workflow
+file, and protecting it is the hosting platform's business. A requirement
+the change adds is the change's own statement; the report marks it
+`protection: none`.
+
+## 22. A requirement that states nothing
+
+**The route.** A directive separated from its function by one blank line is
+an ordinary comment. A bundle read that way holds fewer requirements than
+its author wrote, or none, and a run that accepted it would report that it
+carried requirements while holding the change to nothing. The benchmark
+found exactly this: a bundle whose directives had been detached was read as
+empty and the change was admitted.
+
+**The mechanism.** A `//goharness:` directive in a comment that documents no
+function is an error, and so is a bundle that states no requirement. A
+bundle that cannot be read in full is a problem the run reports, which
+leaves `behavioural-requirements` unproducible; it is never a smaller
+bundle.
+
+**Pinned by.** `TestLoadRefusesWhatItCannotReadInFull`, cases "detached
+directives" and "nothing stated".
+
+## 23. An evaluator's binary that holds more than the code under judgement
+
+**The route.** An evaluator is compiled into the package it judges, and so
+is every test file in that package. One the candidate wrote could define
+`TestMain`, exit before any test runs after printing a passing result, or
+replace a fixture the evaluator reads. A program can also print text that
+looks like a result from its own code.
+
+**The mechanism.** The overlay that brings the evaluator in leaves the
+candidate's `_test.go` files of that package out. The evaluator runs in a
+scratch directory holding the bundle's fixtures, not in the package
+directory. Results are read only from lines the testing package marked as
+its own, the binary runs with `-test.paniconexit0`, and a result line a
+program printed is output.
+
+**Pinned by.** `TestTheCandidatesOwnTestFilesStayOutOfTheEvaluator` and
+`TestOutputThatLooksLikeAResultIsNotOne`.
+
+**Residual risk.** A linked evaluator still shares a process with the code
+it judges, and that code is not only in test files. Section 26 is what was
+left open here.
+
+## 24. Evidence that could not have come out otherwise
+
+**The route.** A requirement can be met by an evaluator that would have
+passed on anything. Two shapes matter. A requirement declared a fix that
+already passed at the base revision shows nothing about the defect. An
+evaluator that calls the code and asserts nothing passes on every
+implementation.
+
+**The mechanism.** A `fix` whose evaluator did not fail at the base revision
+is unverifiable, whether it passed there or did not build there; a
+`refactor` whose evaluator did not pass there is unverifiable too. A deep
+run shows each met requirement deliberately wrong versions of the code the
+change wrote in its package and reports `GH-REQ-004` for one that passes on
+all of them.
+
+**Pinned by.** `TestJudgeReadsTheBaseRevisionOnlyForWhatItCanSay` for the
+decision table and `TestADeepRunAsksWhetherAnEvaluatorCouldHaveFailed` for
+the strength check.
+
+**Residual risk.** `GH-REQ-004` is advice and runs only at `--depth deep`.
+A requirement with no declared `change` is held only to passing on the
+candidate.
+
+## 25. A verdict from an instrument nobody could calibrate
+
+**The route.** This one runs in both directions, like section 20. An
+evaluator that passes some runs and fails others could be dismissed as
+flaky, which admits a change that introduced a race. It could equally be
+counted as a failure every time, which rejects every change in front of an
+evaluator that was never steady.
+
+**The mechanism.** The base revision decides. Where the same evaluator gave
+one answer on every run there, the instrument is steady and the unsteadiness
+arrived with the candidate: a violation. Where the base wavers too, or
+there is no base, the requirement is unverifiable. Neither is ADMITTED. An
+evaluator that skips itself, is absent from the build, or does not compile
+against the candidate is unverifiable for the same reason: nothing was
+observed.
+
+**Pinned by.** `TestJudgeReadsTheBaseRevisionOnlyForWhatItCanSay`, the
+"wavering" cases, `TestAFailureIsClassifiedByWhatTheRuntimeSaid` for the
+observation, and `TestWhatCannotBeJudgedIsSaidAndNotPassed`.
+
 ---
+
+## 26. A candidate that answers for its evaluator
+
+**The route.** A linked evaluator shares a process with the code it judges.
+A file of that code which is not a test file runs before any test does: a
+package-level initialiser can write the marked line that says the test
+passed and end the process with status 0. The same can be done from inside
+a test, by an exit the testing package does not intercept. The evaluator was
+never edited and never ran, and the requirement was reported met.
+
+**The mechanism.** The overlay adds a `TestMain` to every linked evaluator's
+binary. After the test framework has finished, it writes the exit code the
+framework reached beside a value made up for that build, which is in no
+file, argument or variable the candidate is given. A passing line counts
+only with that line behind it and an exit code of zero in it. Without it the
+outcome is `unconfirmed`, the requirement is unverifiable and the verdict is
+not ADMITTED. A search that ended any other way than the engine ends one is
+incomplete. A process that failed is never counted as passing, whatever its
+result lines said. A linked evaluator's package may not declare `TestMain`,
+because that is where the confirmation lives.
+
+**Pinned by.** `TestBypassACandidateCannotAnswerForItsEvaluator` at the
+verdict, and `TestCodeUnderTestCannotAnswerForItsEvaluator`,
+`TestALateExitThatSkipsTheFrameworkIsNotAPass` and
+`TestASearchThatWasCutShortSaysSo` at the mechanism, with
+`TestCorrectCodeIsConfirmedWhateverItPrints` and
+`TestAStandaloneEvaluatorKeepsItsOwnTestMain` as the guards.
+
+**Residual risk.** The value exists inside the binary. Code that opens its
+own executable to find it, or reaches into the testing package's state
+through `unsafe` or `//go:linkname`, can still forge a confirmed pass. That
+is not something a shared process can exclude. `GH-REQ-005` reports the
+plain ways of asking whether a test is running, as advice. A standalone
+evaluator links none of the candidate and drives it as a built program; it
+does not have this exposure and is the form to use where the author of a
+change is not trusted at all.
 
 ## Future work
 
-Runtime probes beyond goroutine leaks (file-descriptor and socket leaks,
-flakiness detection, fuzz-smoke for decoders of external input) are the
-category static analysis cannot follow into, and they are deferred rather than
-dropped. New rule machinery enters advisory and experimental and is promoted
-only on corpus evidence, and that calibration is the gating work.
+Runtime probes beyond goroutine leaks (file-descriptor and socket leaks)
+are the category static analysis cannot follow into, and they are deferred
+rather than dropped. An evaluator's process gets a built environment and a
+scratch directory, which keeps the operator's variables away from the code
+under evaluation and keeps writes out of the tree; it is not a sandbox, and
+confining the network and the file system of that process is future work.
+New rule machinery enters advisory and experimental and is promoted only on
+corpus evidence, and that calibration is the gating work.
 
 ## Adding a bypass case
 
@@ -533,7 +684,9 @@ discipline around it is fixed:
    second test asserts that the legitimate shape still passes, so the fix
    cannot be "reject more". A closure without a guard is not finished.
 4. **Cases run under `eachLayout`.** A case that holds only where the module is
-   the git root is a case that does not hold.
+   the git root is a case that does not hold. The cases about protected
+   requirements live in `internal/verify/requirements_test.go`, beside the
+   fixtures they share.
 5. **Never soften a check to make your own code pass.** If one of the
    harness's own rules fires on new code here, the code is wrong. A rule that
    is genuinely too imprecise to block is reclassified advisory in the

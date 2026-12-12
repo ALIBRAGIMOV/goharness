@@ -85,10 +85,18 @@ func nativeDimensions() map[string]Dimension {
 		policy.RuleToleranceWidened:    DimTestEffectiveness,
 		policy.RuleMutantsSurvived:     DimTestEffectiveness,
 		policy.RuleMutantUnnoticed:     DimTestEffectiveness,
+		policy.RuleMutantSurvived:      DimTestEffectiveness,
 		policy.RuleBenchTimeDelta:      DimPerformance,
 		policy.RuleBenchAllocDelta:     DimPerformance,
 		policy.RuleBenchBroken:         DimPerformance,
 		policy.RuleScopeViolation:      DimRequirements,
+		policy.RuleRequirementViolated: DimRequirements,
+		policy.RuleRequirementEdited:   DimRequirements,
+		policy.RuleBehaviourChanged:    DimRequirements,
+		policy.RuleRequirementWeak:     DimRequirements,
+		policy.RuleHarnessDetected:     DimPolicyIntegrity,
+		policy.RuleFaultUnobserved:     DimTestEffectiveness,
+		policy.RuleObligationLeaked:    DimBoundedResources,
 	}
 }
 

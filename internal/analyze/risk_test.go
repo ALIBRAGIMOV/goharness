@@ -330,14 +330,15 @@ func Classify(score int) string {
 	writeSource(t, dir, "p.go", src)
 	targets := []analyze.FunctionTarget{{Package: ".", File: "p.go", Name: "Classify"}}
 
-	first, err := analyze.GenerateMutants(context.Background(), os.DirFS(dir), targets, 16)
+	firstSet, err := analyze.GenerateMutants(context.Background(), os.DirFS(dir), targets, analyze.MutantOptions{Limit: 16})
 	if err != nil {
 		t.Fatalf("GenerateMutants: %v", err)
 	}
-	second, err := analyze.GenerateMutants(context.Background(), os.DirFS(dir), targets, 16)
+	secondSet, err := analyze.GenerateMutants(context.Background(), os.DirFS(dir), targets, analyze.MutantOptions{Limit: 16})
 	if err != nil {
 		t.Fatalf("GenerateMutants: %v", err)
 	}
+	first, second := firstSet.Mutants, secondSet.Mutants
 	if len(first) == 0 {
 		t.Fatal("no mutants were generated for a function with a comparison")
 	}
@@ -362,13 +363,16 @@ func TestMutantsRespectTheBudget(t *testing.T) {
 	src.WriteString("\treturn 0\n}\n")
 	writeSource(t, dir, "p.go", src.String())
 
-	mutants, err := analyze.GenerateMutants(context.Background(), os.DirFS(dir),
-		[]analyze.FunctionTarget{{Package: ".", File: "p.go", Name: "F"}}, 16)
+	set, err := analyze.GenerateMutants(context.Background(), os.DirFS(dir),
+		[]analyze.FunctionTarget{{Package: ".", File: "p.go", Name: "F"}}, analyze.MutantOptions{Limit: 16})
 	if err != nil {
 		t.Fatalf("GenerateMutants: %v", err)
 	}
-	if len(mutants) != 16 {
-		t.Fatalf("mutants = %d, want the budget of 16", len(mutants))
+	if len(set.Mutants) != 16 {
+		t.Fatalf("mutants = %d, want the budget of 16", len(set.Mutants))
+	}
+	if set.Candidates != 30 {
+		t.Errorf("candidates = %d, want all 30 the operators found: the 14 left out have to be countable", set.Candidates)
 	}
 }
 
@@ -403,10 +407,11 @@ func F(a int) int {
 		})
 	}
 
-	mutants, err := analyze.GenerateMutants(context.Background(), os.DirFS(dir), targets, 16)
+	set, err := analyze.GenerateMutants(context.Background(), os.DirFS(dir), targets, analyze.MutantOptions{Limit: 16})
 	if err != nil {
 		t.Fatalf("GenerateMutants: %v", err)
 	}
+	mutants := set.Mutants
 	if len(mutants) != 16 {
 		t.Fatalf("mutants = %d, want the budget of 16", len(mutants))
 	}
@@ -450,10 +455,11 @@ func F(a int) int {
 		add(pkg, "p.go")
 	}
 
-	mutants, err := analyze.GenerateMutants(context.Background(), os.DirFS(dir), targets, 16)
+	set, err := analyze.GenerateMutants(context.Background(), os.DirFS(dir), targets, analyze.MutantOptions{Limit: 16})
 	if err != nil {
 		t.Fatalf("GenerateMutants: %v", err)
 	}
+	mutants := set.Mutants
 	perPackage := map[string]int{}
 	for _, m := range mutants {
 		perPackage[m.Package]++

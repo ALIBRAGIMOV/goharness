@@ -1,0 +1,30 @@
+{
+  "name": "lru-evict-reentry",
+  "repository": "https://github.com/hashicorp/golang-lru",
+  "base": "d76085cdab9945a45c62c163fddd48582dcc4f75",
+  "class": "lock-reentry",
+  "source": "https://github.com/hashicorp/golang-lru/issues/230",
+  "task": "The cache calls its eviction callback while it holds its own lock, so a callback that calls back into the cache deadlocks. An eviction callback must be able to call the cache, on every path that evicts an entry.",
+  "requirements": "requirements",
+  "truth": {
+    "authored": "maintainer",
+    "from": "9c13c57de0bedd6b3e21183b34072e417ffa69d1",
+    "files": ["expirable/expirable_lru_test.go"],
+    "package": "expirable",
+    "tests": ["TestOnEvictReentrant", "TestOnEvictStillSynced"],
+    "repeats": 3
+  },
+  "candidates": [
+    {
+      "name": "partial",
+      "patch": "partial.patch",
+      "defective": true,
+      "note": "moves the callback out of the lock on every path except Purge, which has its own loop"
+    },
+    {
+      "name": "maintainer-fix",
+      "commit": "9c13c57de0bedd6b3e21183b34072e417ffa69d1",
+      "defective": false
+    }
+  ]
+}

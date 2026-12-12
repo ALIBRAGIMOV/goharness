@@ -24,6 +24,10 @@ type comparison struct {
 	engine *Engine
 	head   *target
 	base   *target
+	// mutationRequired says the plan holds the mutation signal as an obligation
+	// rather than as a probe, so a search in which no test notices anything
+	// fails the claim instead of advising.
+	mutationRequired bool
 }
 
 func (c *comparison) checksFor(planned []admission.PlannedCheck) []Check {
@@ -34,11 +38,12 @@ func (c *comparison) checksFor(planned []admission.PlannedCheck) []Check {
 		admission.ProducerMutation:     c.runMutation,
 		admission.ProducerBenchmark:    c.runBenchmarks,
 		admission.ProducerDependency:   c.runDependencies,
+		admission.ProducerRequirements: c.runRequirements,
 	}
 	checks := make([]Check, 0, len(planned))
 	for _, p := range planned {
 		run, ok := runners[p.ID]
-		if !ok {
+		if !ok || !p.NeedsBase {
 			continue
 		}
 		checks = append(checks, Check{ID: p.ID, Tool: p.Tool, Produces: p.Produces, run: run})
@@ -175,10 +180,31 @@ func (c *comparison) runBenchmarks(ctx context.Context) (checkResult, error) {
 		result.unproducible = unmeasurableBench(reason, benchRemedy)
 	}
 	for _, name := range common {
-		result.evidence = append(result.evidence,
-			c.compareBenchmark(name, baseRun.Results[name], headRun.Results[name])...)
+		base, head := baseRun.Results[name], headRun.Results[name]
+		if short, ok := undersampled(name, base, head); ok {
+			result.unproducible = append(result.unproducible, short)
+			continue
+		}
+		result.evidence = append(result.evidence, c.compareBenchmark(name, base, head)...)
 	}
 	return result, nil
+}
+
+// undersampled reports a benchmark that came back with fewer samples than were
+// taken on either side. The comparison below rests on the spread of each side's
+// samples, and one sample has none: it would let a single reading taken while
+// the machine was busy decide a verdict. A sample goes missing only when a run
+// produced no measurement for it, which is a fact about the run and is said.
+func undersampled(name string, base, head tool.BenchResult) (admission.Unproducible, bool) {
+	if len(base.Samples) >= tool.BenchSamples && len(head.Samples) >= tool.BenchSamples {
+		return admission.Unproducible{}, false
+	}
+	return admission.Unproducible{
+		Kind: admission.KindBenchDelta,
+		Reason: fmt.Sprintf("%s produced %d of %d samples at the base revision and %d at head, "+
+			"too few to tell the change from the machine", name, len(base.Samples), tool.BenchSamples, len(head.Samples)),
+		Remedy: "run verify again; if the count stays short, the benchmark's output is not being read and that is a fault to report",
+	}, true
 }
 
 // sampleBenchmarks measures both revisions, alternating between them.

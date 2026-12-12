@@ -78,6 +78,7 @@ it is everything a repair needs and the same size on any repository:
     jq '{verdict, sufficientForCompletion,
          claims: [.claims[] | select(.state == "FAIL" or .state == "INCONCLUSIVE")
                   | {dimension, state, reason}],
+         behaviour: {statement: .behaviour.statement, failures: .behaviour.failures},
          unproducible, failures,
          blocking: [.evidence[] | select(.blocking) | {ruleId, file, line, message, fix}]}' report.json
 
@@ -87,11 +88,21 @@ Work the document in this order:
    true.
 2. `claims[].state` - FAIL: fix it. INCONCLUSIVE: produce the evidence named
    in `claims[].missingEvidence`, which is a different job.
-3. `unproducible[]` - why an obligation could not be discharged, each with the
-   `remedy` that would produce it.
-4. `failures[]` - a tool that could not run, with a `hint`; never a statement
+3. `behaviour.failures[]` - a protected requirement the change breaks. Each
+   record is complete: `statement` is what must hold, `observed` what
+   happened instead, `input` the generated input where there is one,
+   `repair.scope` the files to look in, and `replay[0]` the command that
+   shows it again. Repair the code, run that command until it prints
+   PASSES, then verify. The requirement is never in scope: the copy that
+   judges you is one you cannot write, and an edit to a committed one is
+   GH-REQ-002. `behaviour.statement` says what the verdict rests on when
+   there are no requirements at all.
+4. `unproducible[]` - why an obligation could not be discharged, each with the
+   `remedy` that would produce it. A requirement that could not be decided
+   is here, under `behavioural-requirements`, with the reason for each.
+5. `failures[]` - a tool that could not run, with a `hint`; never a statement
    about the code.
-5. `evidence[]` - already in consequence order: silent-loss, unsafe-behavior,
+6. `evidence[]` - already in consequence order: silent-loss, unsafe-behavior,
    structural, hygiene. Work it in that order. `blocking: false` is advisory
    or pre-existing debt and does not have to be fixed. `state` says whether
    the base revision already had the finding, and `unattributed` means the
@@ -101,8 +112,8 @@ Work the document in this order:
    to what you wrote (`added-line`, `changed-file`, `changed-package`,
    `untouched`). `new` plus `untouched` is a package the change broke without
    editing, and it blocks.
-6. `evidence[].fix.command` - the exact command that closes that finding.
-7. `summary.debtInChangedFiles` - pre-existing findings in files you edited,
+7. `evidence[].fix.command` - the exact command that closes that finding.
+8. `summary.debtInChangedFiles` - pre-existing findings in files you edited,
    on lines you did not write; the repository's debt, not this change's.
 
 `verify` renders the diff view by default: every blocking row, every new or
@@ -136,6 +147,15 @@ INCONCLUSIVE, not admitted.
 - **Never unlist a requirement.** A test named under `acceptance:` in
   `goharness.task.yaml` binds until it passes; an entry committed at the base
   revision stays in force when the line or the file is deleted.
+- **Never edit a protected requirement to pass it.** The files under
+  `.goharness/requirements` are judged from the base revision's copy, so an
+  edit changes nothing in this run and is reported as GH-REQ-002. You may add
+  a requirement; you may not rewrite or remove one. If a requirement is
+  wrong, say so and stop: changing it is its owner's decision.
+- **Never make code behave differently under test.** Branching on
+  `testing.Testing`, a test flag or a verifier's variable is reported
+  (GH-REQ-005), and a repair that special-cases the one recorded input fails
+  the next search, which starts from the same seed and finds the next one.
 ```
 
 ---
@@ -170,6 +190,22 @@ them first.
 Whether it is the change that was asked for is the contract's to say: commit
 a `goharness.task.yaml` that names the acceptance tests before handing the
 task over, failing if need be, and the agent cannot finish until they pass.
+
+**Saying what correct means, where the agent cannot rewrite it.** An
+acceptance test is the agent's own test under a name you chose. A protected
+requirement is a test the agent could not have written the answer to: commit
+it under `.goharness/requirements` before handing the task over, or keep it
+outside the workspace and pass `--requirements DIR`. Mark it
+`//goharness:change fix` and the gate also checks that it fails before the
+work and passes after. The agent gets back one record per broken
+requirement, with what was observed and the command that replays it; it
+does not get a way to edit the requirement.
+[docs/behaviour.md](behaviour.md) is the full description.
+
+**Several attempts at one task.** `goharness candidates --base REV A B C`
+judges several branches against the same copy of the requirements and
+prints them side by side, which is what choosing among attempts needs. The
+one you choose still has to pass `goharness verify`.
 
 **Why the fragment says "never".** The threat model of this gate is the
 operator: an agent optimising "pass with minimum effort" reaches for the gate

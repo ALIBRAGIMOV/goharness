@@ -1,0 +1,29 @@
+diff --git a/retry.go b/retry.go
+index 513771e..af69525 100644
+--- a/retry.go
++++ b/retry.go
+@@ -190,12 +190,18 @@ func Retry[T any](ctx context.Context, operation Operation[T], opts ...RetryOpti
+ 			args.Notify(err, next)
+ 		}
+ 
+-		// Wait for the next backoff period or context cancellation.
+-		args.Timer.Start(next)
+-		select {
+-		case <-args.Timer.C():
+-		case <-ctx.Done():
+-			return res, &RetryError{LastErr: lastErr, Cause: context.Cause(ctx)}
++		// Wait for the next backoff period or context cancellation, then decide
++		// once: a context cancelled before, during or exactly at the end of the
++		// wait stops the retry.
++		if context.Cause(ctx) == nil {
++			args.Timer.Start(next)
++			select {
++			case <-args.Timer.C():
++			case <-ctx.Done():
++			}
++		}
++		if cerr := context.Cause(ctx); cerr != nil {
++			return res, &RetryError{LastErr: lastErr, Cause: cerr}
+ 		}
+ 	}
+ }

@@ -11,11 +11,13 @@ A change is ADMITTED only when every applicable quality claim has sufficient
 evidence. Missing evidence is INCONCLUSIVE, never a pass.
 
 Commands
-  verify        admission gate: the diff, its reverse dependencies, base/head
-                comparison, and the full claims model
+  verify        admission gate: the diff, its reverse dependencies, the base
+                revision, protected requirements, and the full claims model
   audit         repository audit: the whole codebase at head, every risk domain
-                active, plus vulnerability scanning and repo-wide race detection
   fast          developer loop aid over changed packages; NOT an admission gate
+  replay        run the behavioural failures a report recorded again
+  explore       search protected properties for counterexamples, in shards
+  candidates    judge several revisions against the same requirements
   setup         provision the pinned tools and the vulnerability database once
   tools update  refresh the vulnerability database and re-provision moved pins
   fix           apply one rule's mechanical remediation (writes files)
@@ -24,25 +26,24 @@ Commands
   doctor        report the environment, tool pins, cache, and stale state
   stats         what the recorded runs add up to: verdicts, first-pass rate, time
   skill         print the agent skill, or install it for Claude Code and Codex
-  help, version this text, "help <command>", "help contract"; the version and pins
+  help, version this text, "help <command|contract|requirements>"; the pins
 
-Flags for verify, audit and fast
+Flags for verify, audit and fast ("goharness help <command>" lists the others)
   --json              emit the goharness.report/v2 document
   --agent             machine protocol: JSON on stdout, human text on stderr
   --report FILE       write the JSON document to FILE, not to stdout
   --dir DIR           any directory inside the module to verify (default ".")
   --base REV          explicit base revision (verify only)
   --contract FILE     task contract (default: goharness.task.yaml, else implicit)
-  --timeout DURATION  wall-clock budget (default 20m; audit is unlimited)
+  --requirements DIR  protected requirements kept outside the tree
+  --depth D           quick, standard or deep; --budget and --workers refine it
+  --timeout DURATION  wall-clock budget (default 20m; audit and deep unlimited)
   --jobs N            checks to run at once (default: one per CPU)
   --explain-plan      print the obligation set and exit
   --no-cache          recompute the base snapshot; reuse and record nothing
   --evidence MODE     full, diff, new or top (verify defaults to diff)
-  --quiet             reduce output to the verdict line
-  --no-color          never colourise (NO_COLOR is honoured too)
+  --quiet, --no-color the verdict line only; never colourise (NO_COLOR too)
   -v, -vv, --log-json INFO, then DEBUG diagnostics on stderr, JSON with --log-json
-
-The other commands take their own flags; "goharness help <command>" lists them.
 
 Exit codes (verification commands; "goharness help diff" gives diff's own)
   0   ADMITTED       every applicable claim has sufficient evidence
@@ -60,13 +61,14 @@ Agent protocol
     sufficientForCompletion  the task may be called done only when it is true
     claims[].state           FAIL: fix it. INCONCLUSIVE: produce the evidence
                              named in claims[].missingEvidence
+    behaviour.failures[]     a requirement the change breaks: expected,
+                             observed, .repair.scope, and .replay to see it again
     unproducible[]           why an obligation could not be discharged, each
                              with .remedy, the action that would produce it
     evidence[].blocking      true stops admission; false is advisory or
                              pre-existing debt and does not have to be fixed
     evidence[].origin        added-line, changed-file, changed-package or
-                             untouched: how close it is to what this change
-                             wrote. new plus untouched blocks like anything new
+                             untouched; new plus untouched still blocks
     evidence[]               consequence order: silent-loss, unsafe-behavior,
                              structural, hygiene; work it so, never by count
     evidence[].fix.command   the exact command that closes that finding
@@ -76,15 +78,13 @@ Agent protocol
                              failure is never a statement about the code
 
   "goharness explain RULE-ID", or FINGERPRINT with --report, explains any
-  finding; where one carries a goharness fix command, that command applies it.
-  "goharness fast" is never sufficient. "goharness setup" provisions tools
-  once; verification never installs anything or uses a network.
+  finding. "goharness fast" and "goharness replay" are never sufficient.
+  "goharness setup" provisions tools once; verification never installs anything
+  or uses a network.
 
 Examples
-  goharness verify --agent
-  goharness verify --agent --evidence full > report.json
-
-Run "goharness help <command>" for details on any command.
+  goharness verify --agent --report report.json
+  goharness verify --agent --requirements ../requirements --depth deep
 `
 
 func commandUsage(command string) string {
@@ -105,6 +105,7 @@ func hasCommandUsage(command string) bool {
 // be documented at the terminal.
 func perCommandUsage() map[string]string {
 	usage := verificationUsage()
+	maps.Copy(usage, behaviourUsage())
 	maps.Copy(usage, provisioningUsage())
 	maps.Copy(usage, referenceUsage())
 	usage["update"] = usage["tools"]
@@ -116,6 +117,8 @@ func perCommandUsage() map[string]string {
 // verification topic too large to read.
 const verifyUsage = `usage: goharness verify [--agent] [--json] [--report FILE]
                         [--dir DIR] [--base REV] [--contract FILE]
+                        [--requirements DIR] [--approve-requirements DIGEST]
+                        [--depth D] [--budget B] [--workers N]
                         [--evidence MODE] [--timeout D] [--jobs N] [--explain-plan]
                         [--no-cache] [--quiet] [--no-color] [-v|-vv] [--log-json]
 
@@ -164,6 +167,23 @@ same verdict.
 
 A task contract narrows scope or records a permission: see
 "goharness help contract".
+
+Protected requirements are Go tests the change could not rewrite: the ones the
+base revision commits under .goharness/requirements, and the ones a directory
+named with --requirements holds outside the tree. Each is run against the
+change and against the base revision. One the change breaks is GH-REQ-001 and
+rejects it, with a record in behaviour.failures[] that "goharness replay" runs
+again. An edit to a committed requirement is GH-REQ-002 until its owner passes
+the new bundle's digest to --approve-requirements. See "goharness help
+requirements".
+
+--depth sets how far behavioural evidence searches and never what counts as a
+failure: quick runs each scenario once and explores nothing; standard, the
+default, repeats scenarios and explores each property from one seed under a
+count of inputs, so two runs spend the same computation; deep repeats more,
+explores from several seeds, runs every mutant with the fault operators, and
+has no default timeout. --budget (5000x or 30s) and --workers replace the
+exploration figures.
 
 Examples
   goharness verify --agent
@@ -465,7 +485,7 @@ Examples
 func knownCommands() []string {
 	return []string{
 		"verify", "audit", "fast", "setup", "tools", "fix",
-		"explain", "diff", "doctor", "stats", "skill", "help", "version",
+		"explain", "diff", "doctor", "stats", "skill", "replay", "explore", "candidates", "help", "version",
 	}
 }
 
@@ -476,3 +496,126 @@ func indent(s, prefix string) string {
 	}
 	return strings.Join(lines, "\n") + "\n"
 }
+
+// behaviourUsage holds the topics about behavioural verification: the commands
+// that work with a recorded failure, and the file format of a requirement.
+func behaviourUsage() map[string]string {
+	return map[string]string{
+		"replay":       replayUsage,
+		"explore":      exploreUsage,
+		"candidates":   candidatesUsage,
+		"requirements": requirementsUsage,
+	}
+}
+
+const replayUsage = `usage: goharness replay [--requirement ID] [--dir DIR] [--jobs N] REPORT
+
+Runs the behavioural failures a report recorded again, on the current tree:
+the same evaluator, from the same copy of its requirement bundle, with the same
+generated input and the same bounds. It is the short loop of a repair, one
+evaluator instead of a whole verification.
+
+  PASSES       the evaluator now passes with the recorded input
+  REPRODUCED   the recorded failure happened again
+  UNAVAILABLE  the failure cannot be run as recorded, with the reason; a
+               bundle whose bytes changed since is never replayed
+
+REPORT is a goharness.report/v2 document, the file "verify --report" writes.
+--requirement replays one failure by its requirement ID.
+
+A replay answers for the recorded failures and nothing else. A repair that
+passes it is finished only by "goharness verify --agent".
+
+Exit codes
+  0  no recorded failure fails any longer
+  1  at least one recorded failure was reproduced
+  2  a failure could not be replayed, or the report could not be read
+`
+
+const exploreUsage = `usage: goharness explore [--requirements DIR] [--budget B] [--workers N]
+                         [--shard I/N] [--out FILE] [--corpus DIR] [--dir DIR]
+       goharness explore --merge [--out FILE] [--corpus DIR] FILE...
+
+Searches the fuzz requirements of a bundle for inputs they reject, on the
+working tree, under a larger budget than a verification spends. The default is
+20000 generated inputs per property from each of four seeds.
+
+  --budget B     inputs per property and seed, as a count (50000x) or a
+                 duration (10m); a count is spent on the same inputs every run
+  --workers N    independent seeds per property
+  --shard I/N    take part I of N of the search's jobs, each job being one
+                 requirement from one seed, so N machines can each take a part
+  --out FILE     write the goharness.exploration/v1 document
+  --merge        fold the documents named as arguments into one; parts of
+                 different bundles, revisions or budgets are refused
+  --corpus DIR   write each counterexample below DIR, where its evaluator's
+                 package looks for it; with DIR a bundle's root the inputs land
+                 in the bundle and the next verification replays them
+
+A search is an input to a decision, not one: nothing it writes is read by
+"goharness verify" until a counterexample is put in a bundle. A search that
+finds nothing has shown nothing beyond the inputs it ran.
+
+Exit codes
+  0  no counterexample
+  1  an input breaks a requirement
+  2  a requirement could not be searched, or the search could not run
+`
+
+const candidatesUsage = `usage: goharness candidates --base REV [--requirements DIR] [--depth D]
+                            [--budget B] [--workers N] [--json] REV...
+
+Judges several revisions against one copy of the protected requirements and
+prints them side by side. Every candidate meets the same evaluators, built from
+the same bytes, and is compared with the same base revision. Without
+--requirements the bundle is the one the base revision commits.
+
+It answers which of several attempts does what was required, and nothing
+else: no lint, no tests of the repository's own, no comparison of findings.
+The candidate that is chosen still has to pass "goharness verify".
+
+Exit codes
+  0  at least one candidate meets every requirement
+  1  every candidate violates one
+  2  none violates one and something could not be verified
+`
+
+const requirementsUsage = `Protected requirements
+
+A requirement is a Go test or fuzz function with directives in its doc
+comment. The function decides it; the comment is its statement.
+
+    // Retry makes no further attempt once its context is cancelled.
+    //
+    //goharness:requirement RETRY-CANCEL
+    //goharness:source https://example.invalid/issues/194
+    //goharness:change fix
+    func TestRetryStopsAfterCancel(t *testing.T) { ... }
+
+  requirement ID   names it; required
+  source TEXT      where it came from
+  change KIND      fix: it must fail at the base revision and pass now
+                   refactor: it must pass at both and log the same lines
+                   feature: nothing is asked of the base revision
+  subject DIR      a main package the evaluator drives as a built program; it
+                   is then built on its own and reads HARNESS_SUBJECT and
+                   HARNESS_BASELINE for the two builds
+  budget B         inputs a fuzz evaluator asks for per seed
+  domain a=0..5    the finite inputs a fuzz evaluator is run over in full
+  timeout D        the bound on one run (default 1m)
+
+Files mirror the module: retry/cancel_test.go judges the package in retry/.
+Fixtures beside an evaluator travel with it, and it runs where they are.
+
+Where a bundle lives decides what protects it:
+  --requirements DIR            outside the tree: the change could not write it
+  .goharness/requirements       the copy at the base revision judges the change
+  --approve-requirements DIGEST the tree's copy binds, by its exact bytes
+
+A change that rewrites or removes a committed requirement file is judged by
+the file as it was, and the edit is GH-REQ-002. Adding one is not an edit.
+
+Each requirement ends met, violated (GH-REQ-001, REJECTED) or unverifiable
+(INCONCLUSIVE), with what the base revision showed: fixed, held, new,
+regressed or unmet. docs/behaviour.md is the full description.
+`

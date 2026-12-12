@@ -89,6 +89,7 @@ func WriteTextWithOptions(w io.Writer, version string, r verify.Result, opts Tex
 	writeHeader(&b, p, version, r)
 	writeClaims(&b, p, r)
 	writeCounts(&b, p, r, opts.Scope)
+	writeBehaviour(&b, p, r)
 	writeBaseline(&b, p, r)
 	writePolicyShadow(&b, p, r)
 	writeFailures(&b, p, r)
@@ -241,7 +242,8 @@ func writeCounts(b *strings.Builder, p Palette, r verify.Result, scope Scope) {
 
 // writeMutation says what the mutation check measured, in one line. A
 // discharged test-effectiveness claim over zero mutants is honest only when
-// the reader can see that zero.
+// the reader can see that zero, and one killed mutant is honest only beside
+// the count of the ones nobody ran.
 func writeMutation(b *strings.Builder, p Palette, r verify.Result) {
 	m := r.Mutation
 	if m == nil {
@@ -254,17 +256,27 @@ func writeMutation(b *strings.Builder, p Palette, r verify.Result) {
 	case m.Mutants == 0:
 		line = fmt.Sprintf("mutation: %d changed function(s) offer no construct to mutate", m.Targets)
 	default:
-		line = fmt.Sprintf("mutation: %d mutant(s) over %d changed function(s) in %d package(s); "+
-			"%d ran, %d killed, %d survived; a test noticed one in %d package(s)",
-			m.Mutants, m.Targets, m.Packages, m.Ran, m.Killed, m.Survived, m.PackagesNoticed)
-		if m.Unbuilt > 0 {
-			line += fmt.Sprintf(", %d did not build", m.Unbuilt)
-		}
-		if m.TimedOut > 0 {
-			line += fmt.Sprintf(", %d timed out", m.TimedOut)
+		line = fmt.Sprintf("mutation (%s): %d of %d possible mutant(s) selected over %d changed function(s) in %d package(s); "+
+			"%d ran: %d killed, %d survived; %d not run, %d did not build, %d timed out; a test noticed one in %d package(s)",
+			mutationPath(m), m.Mutants, m.Candidates, m.Targets, m.Packages,
+			m.Ran, m.Killed, m.Survived, m.NotRun, m.Unbuilt, m.TimedOut, m.PackagesNoticed)
+		if !m.Exhaustive && m.NotRun > 0 {
+			line += "; one kill settles a package on this path, so it shows a defect can be noticed, " +
+				"not how many would be: --depth deep runs every mutant"
 		}
 	}
 	fmt.Fprintf(b, "%s\n", p.dim(line))
+}
+
+func mutationPath(m *verify.MutationCoverage) string {
+	path := "first-kill path"
+	if m.Exhaustive {
+		path = "every mutant"
+	}
+	if !m.Required {
+		path += ", advisory probe"
+	}
+	return path
 }
 
 // Past slowCheckThreshold the report says where the time went. Below it the
