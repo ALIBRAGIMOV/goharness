@@ -79,7 +79,7 @@ flowchart LR
 Four known-defective changes to public Go repositories, scored by held-out
 tests that no tool saw:
 
-| | Defective changes caught |
+| Judge | Defective changes caught |
 |---|---|
 | The projects' own CI | 1 of 4 |
 | goharness | 4 of 4 |
@@ -113,15 +113,13 @@ skill for Claude Code and Codex. Details: [agent contract](docs/agent-contract.m
 
 ## Learn more
 
-| | |
-|---|---|
-| [Guide](docs/guide.md) | The long read: everything it runs, what a change cannot do to the gate, questions people ask |
-| [Philosophy](docs/philosophy.md) | The bet and the principles the code holds to |
-| [Admission model](docs/admission-model.md) | Claims, obligations, the report, the CLI |
-| [Behaviour](docs/behaviour.md) | Protected requirements, replay, mutation, injected faults |
-| [Threat model](docs/threat-model.md) | Every route to an unearned `ADMITTED` and the test that closes it |
-| [Alongside golangci-lint](docs/adopting-alongside-golangci.md) | Adopting the gate in a repository that already lints |
-| [Releases](docs/releases/) | What each release changed |
+- **[Guide](docs/guide.md)**: the long read. Everything it runs, what a change cannot do to the gate, questions people ask.
+- **[Philosophy](docs/philosophy.md)**: the bet and the principles the code holds to.
+- **[Admission model](docs/admission-model.md)**: claims, obligations, the report, the CLI.
+- **[Behaviour](docs/behaviour.md)**: protected requirements, replay, mutation, injected faults.
+- **[Threat model](docs/threat-model.md)**: every route to an unearned `ADMITTED` and the test that closes it.
+- **[Alongside golangci-lint](docs/adopting-alongside-golangci.md)**: adopting the gate in a repository that already lints.
+- **[Releases](docs/releases/)**: what each release changed.
 
 Requires Go 1.27 or later. [MIT](LICENSE).
 
