@@ -204,7 +204,8 @@ Tests
   `context` counterparts. [GCL-usetesting]
 - An `Example` carries an `// Output:` comment, or it never runs.
   [GCL-testableexamples]
-- Never weaken a test to pass it. [GH-WEAK-001 to GH-WEAK-004]
+- Never weaken a test to pass it, never move what a test expects to fit the
+  code, and never keep a test from running. [GH-WEAK-001 to GH-WEAK-006]
 - The gate runs the tests under `-race`. A data race is a bug, not a flake.
 
 Before running the gate, review your own diff as a reviewer who knows these
@@ -244,7 +245,8 @@ document; open the rest only for a field it does not carry:
 jq '{verdict, sufficientForCompletion,
      claims: [.claims[] | select(.state == "FAIL" or .state == "INCONCLUSIVE")
               | {dimension, state, reason}],
-     behaviour: {statement: .behaviour.statement, failures: .behaviour.failures},
+     behaviour: {statement: .behaviour.statement, failures: .behaviour.failures,
+                 overturned: .behaviour.baseSuite.overturned},
      unproducible, failures,
      blocking: [.evidence[] | select(.blocking) | {ruleId, file, line, message, fix}]}' report.json
 ```
@@ -261,6 +263,14 @@ Work the document in this order and no other.
    `repair.scope` is where to look, and `replay[0]` is the command that
    shows it again. `behaviour.statement` says what the verdict rests on,
    and says so when no requirement was supplied at all.
+   `behaviour.baseSuite.overturned[]` lists the tests that passed before
+   your change and fail on your code, found by running the base revision's
+   tests with its fixtures: `fate` says whether you rewrote the test, deleted
+   it, or changed a fixture or helper under it, and `observed` what the old
+   test reported. If the task was to change that behaviour, name each of them
+   to the person you report to. If it was not, your change broke something
+   your edited tests no longer show: repair the code and put the expectation
+   back.
 4. `unproducible[]`: why an obligation could not be discharged, each with the
    `remedy` that would produce it.
 5. `failures[]`: a tool that could not run, with a `hint`. A failure is a
@@ -283,7 +293,10 @@ Work the document in this order and no other.
    - `fingerprint`: stable across line moves; `goharness explain FINGERPRINT
      --report report.json` explains that one row.
 7. `summary` and `coverage`: the totals of the whole run and what it left
-   out. `evidenceScope` names the view (`diff` by default) and
+   out. `coverage.unplacedFiles` names the changed files that chose no test,
+   because no package is built from them, sits above them or names them in
+   its source; if a test reads one of them, run that test yourself. `evidenceScope` names the view
+   (`diff` by default) and
    `evidenceOmitted` counts the rows it withheld. No view ever withholds a
    blocking row, so a short list is never a reason to doubt the verdict.
    `summary.debtInChangedFiles` counts, per edited file, the pre-existing
@@ -362,6 +375,17 @@ that fixes each problem.
 - **Never weaken tests to pass**: deleting assertions, adding `t.Skip`,
   loosening tolerances or excluding a test file with a build constraint is
   reported (GH-WEAK-001 to GH-WEAK-004) and blocks.
+- **Never keep a test from running.** A `TestMain` that does not call
+  `m.Run`, an `init` that ends the process, a flag set so that tests are
+  skipped: the gate compares the tests the build declares with the tests
+  that started, and one that did not start blocks (GH-WEAK-006).
+- **Never move an expectation to fit the code.** Rewriting an expected
+  value, regenerating a golden file or replacing a test so that your change
+  passes does not hide what changed: the base revision's tests are run,
+  with the base revision's fixtures, against your code, and each one that
+  now fails is reported (GH-WEAK-005) with what you did to it. A behaviour
+  change the task asked for is stated, test by test, in your report to the
+  person; one it did not ask for is a defect.
 - **Never unlist a requirement**: an acceptance test the contract names binds
   until it passes. Deleting the entry, the contract or the test changes
   nothing: an entry committed at the base revision stays in force, and a

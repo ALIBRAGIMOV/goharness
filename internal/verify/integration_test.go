@@ -793,6 +793,35 @@ func TestBenchmarkEvidenceIsProducedWhenBenchmarksExist(t *testing.T) {
 	}
 }
 
+// TestASlowdownOfABenchmarkedFunctionIsReported is the true-positive half of
+// the time comparison, which every other test of it approaches from the side
+// of what must not be reported. A change that makes a benchmarked function do
+// several times the work is slower on every sample of the first sampling and
+// on every sample taken again of that benchmark alone, and that is the one
+// case the rule exists to stop.
+func TestASlowdownOfABenchmarkedFunctionIsReported(t *testing.T) {
+	useGolangci(t)
+	f := newFixture(t)
+	f.write("lib/lib.go", benchmarkedLibrary)
+	f.write("lib/lib_test.go", benchmarkSource)
+	f.commit("baseline with a benchmark")
+	f.write("lib/lib.go", strings.Replace(benchmarkedLibrary,
+		"\ttotal := 0\n\tfor i := range n {\n\t\ttotal += i\n\t}\n",
+		"\ttotal := 0\n\tfor range 40 {\n\t\ttotal = 0\n\t\tfor i := range n {\n\t\t\ttotal += i\n\t\t}\n\t}\n", 1))
+
+	result := run(t, f, verify.ModeVerify)
+	requireVerdict(t, result, admission.VerdictRejected)
+	var slowed []string
+	for _, e := range result.Evidence {
+		if e.RuleID == policy.RuleBenchTimeDelta {
+			slowed = append(slowed, e.Message)
+		}
+	}
+	if len(slowed) != 1 || !strings.Contains(slowed[0], "BenchmarkSum slowed by") || !strings.Contains(slowed[0], "measured again by itself") {
+		t.Fatalf("findings = %q, want BenchmarkSum reported once, on its second measurement", slowed)
+	}
+}
+
 func TestAuditIsRepositoryWideAndActivatesEveryRisk(t *testing.T) {
 	useGolangci(t)
 	f := newFixture(t)

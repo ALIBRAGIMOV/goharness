@@ -8,7 +8,7 @@ goharness is a deterministic admission gate for Go changes. It decides ADMITTED 
 
 - `docs/architecture.md`: pinned versions, dependencies, package layout, core decisions
 - `docs/admission-model.md`: claims, obligations, risk domains, the comparison, the report, the ledger, the CLI
-- `docs/behaviour.md`: protected requirements, evaluators, the failure record and replay, depth and assurance, mutation and faults, path analysis
+- `docs/behaviour.md`: protected requirements, evaluators, the base revision's suite replayed against a change, the failure record and replay, depth and assurance, mutation and faults, path analysis
 - `docs/toolchain.md`: tool provisioning, checksums, the cache, the offline vulnerability database
 - `docs/threat-model.md`: every route to an unearned ADMITTED and the test that keeps it closed
 
@@ -21,14 +21,14 @@ The completion protocol below also ships as the agent skill in `internal/skill/S
 Every task in this repository ends the same way:
 
 ```bash
-go build -o /tmp/gh ./cmd/goharness && /tmp/gh verify --agent
+go build -o /tmp/gh ./cmd/goharness && /tmp/gh verify --agent --timeout 45m
 ```
 
 The task is complete only when the verdict is `ADMITTED`. Resolve every `FAIL` and `INCONCLUSIVE` claim in the JSON output. `goharness fast` is a development aid; it is never sufficient to finish. Use `goharness explain RULE-ID` to understand any finding.
 
 What this run costs, and how to spend it:
 
-- On this repository it takes about fifteen minutes. Twelve of them are the tests under the race detector, nearly all in `./internal/verify`, the harness's own integration suite, and under three are mutation. The default `--timeout` of 20m fits on a fast machine with little to spare; pass `--timeout 45m`, which is what CI passes, on a slower one.
+- On this repository it takes about twenty-three minutes. Nineteen of them are the tests under the race detector, nearly all in `./internal/verify`, the harness's own integration suite, and under three are mutation. That is past the default `--timeout` of 20m, so pass `--timeout 45m`, which is what CI passes; without it the run ends INCONCLUSIVE on its budget.
 - It already runs gofmt, goimports, vet, `go fix`, `go mod tidy -diff`, golangci-lint, the tests under the race detector, benchmarks and mutation. Nothing in the list below needs to be run in full before it.
 - Run it **once, at the end**, detached (`nohup ... > /tmp/verify.json 2> /tmp/verify.err &`), because interactive shell tools cap a command at ten minutes and a run that is killed reports nothing. Do not rerun it after every edit; rerun it after the last edit.
 - Two runs for a byte-identical report are required only when you changed how findings are identified or compared (`internal/evidence`, an `Identity` assignment, `Realign`, `Compare`, the report renderers). CI performs that comparison on every push regardless, so it is not a local ritual.
@@ -60,7 +60,7 @@ go fix -diff ./...                                                # seconds; whe
 go test ./internal/<pkg> -run 'TestName' -count=1                 # the test you wrote and its neighbours
 ```
 
-`go test ./internal/verify` as a whole is ten minutes and under `-race` twelve; run named tests while iterating, and let `verify --agent` run the suite. Never run `go test ./...` and `go test -race ./...` back to back by hand: the second contains the first, and the gate contains both.
+`go test ./internal/verify` as a whole is sixteen minutes and under `-race` nineteen, and `go test` stops a package at ten unless it is given `-timeout`; run named tests while iterating, and let `verify --agent` run the suite. Never run `go test ./...` and `go test -race ./...` back to back by hand: the second contains the first, and the gate contains both.
 
 Every integration test in `internal/verify` builds a git repository and runs the whole pipeline, and costs every future gate run one to three seconds under the race detector. When one producer is under test, write a unit test of that producer; add an integration test for a property of the verdict.
 
@@ -84,9 +84,11 @@ internal/repo        repository discovery, git, worktree snapshots
 internal/verify      pipeline engine, check scheduling, base/head orchestration,
                      the judgement of requirements, replay, exploration, candidates
 internal/requirement protected requirements: directives, bundles, digests, drift
-internal/evaluate    builds and runs evaluators against one tree; observes, never judges
+internal/evaluate    builds and runs evaluators and base-revision suites against one
+                     tree; observes, never judges
 internal/flow        SSA path analysis of transactions, locks and files
-internal/change      base resolution, ChangeSet, hunks, package graph, affected scope
+internal/change      base resolution, ChangeSet, hunks, package graph with its tests,
+                     affected scope, placement of files that are not Go source
 internal/policy      rule registry (GH-*, GCL-*, UBER-*, GO-*), packs, exceptions, ledger
 internal/tool        external process runners, golangci-lint, go toolchain
 internal/toolcache   content-addressed cache, checksummed downloads, vuln DB snapshots
@@ -102,6 +104,11 @@ Rules that keep it healthy:
 
 - Verdict semantics live in `internal/admission` and `internal/verify`. A tool failure becomes a `CheckFailure` and INCONCLUSIVE; it never becomes evidence. Do not blur this line.
 - `internal/evaluate` is mechanism and `internal/verify` is judgement. An evaluator's outcome says what was observed on one tree; what that means for a change is decided in one place, `judge`, from the candidate's outcome and the base revision's. Do not teach the runner which tree is the candidate.
+- The base revision's tests are an evaluator too. `internal/verify/expectations.go` checks the base revision out a second time and copies the change into that tree, except for test files and fixtures; `internal/evaluate` builds and runs a package's suite there (`Suite`), and the base revision's own binary in the base worktree, so the two differ in the code and in nothing a test can see of where it is. Never build the base tests in the working tree, and never run them in a directory other than the tree they were built in: their paths, their fixtures and the files the code opens would then belong to two revisions. A test is an overturned expectation only when it passed every run at the base revision, failed every run in the replay, and the change's own suite does not fail it. The finding, `GH-WEAK-005`, is advisory: the run can show that an expectation moved, never whether it was meant to.
+- Leaving a base test out of a replay is only honest when nothing that stays could mean something else without it: a declaration goes with everything in the test files that mentions it, a method goes with its type, and what every test starts from is never removed.
+- A package's exit status is not evidence that its tests ran. The test producers compare the tests a build declares with the tests `go test` reported starting, at head and at base, and a declared test that started in neither is the repository's gap while one that stopped starting is the change's (`GH-WEAK-006`).
+- What a change reaches is decided in `internal/change` and nowhere else: Go files through the import graph, which is loaded with the tests, and every other changed file through `InputsFor`, by where it is and by which packages' source names it. A fixture is a file under `testdata` that nothing compiles in, or one named `*.golden`: a convention, deliberately not a guess about who reads a file. A file the rules place nowhere is reported in `coverage.unplacedFiles`; it is never dropped silently, and no producer narrows the test scope on its own. Paths come from git verbatim.
+- A test failure is pre-existing only where the base revision shows the same failure. The base revision is a clean checkout and lacks what git does not track, so a failure of another kind there is not an excuse.
 - A requirement is met, violated or unverifiable. There is no fourth state in which it is assumed to hold, and an evaluator that skips, is absent, does not build or cannot be calibrated is unverifiable, never met.
 - Everything a search does is folded in a fixed order: outcomes in the order of the requirements, exploration jobs by position, the counterexample of the lowest seed. Which process finished first must never reach a report.
 - Evidence fingerprints exclude line numbers and any volatile data. Nothing time-based or random may enter the deterministic report portion.

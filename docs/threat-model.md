@@ -657,6 +657,298 @@ evaluator links none of the candidate and drives it as a built program; it
 does not have this exposure and is the form to use where the author of a
 change is not trusted at all.
 
+## 27. A change no Go file names
+
+**The route.** The scope of a run was seeded from the Go files of the change
+and from nothing else. A change that edited only a file the build embeds, an
+assembly source, or a fixture a test opens selected no package. The report
+said "0 test packages", the claim that the tests pass was discharged over
+none of them, and a change that turned the suite red was ADMITTED.
+
+**The mechanism.** A changed file that is not the Go source of a package is
+placed with what reads it, by three rules. A file a package is compiled from
+(what its code embeds, its assembly and C sources) selects that package as an
+edited Go file does, dependents included. A file selects the tests of every
+package at or above its directory, and a file under a `testdata` directory
+also the tests of every package below the directory that holds it, a
+`testdata` above the module included. And a file is placed with the source
+that spells it in a string: its own name wherever a string holds it, or the
+name of a directory on its path where that is written as a path, inside one
+or as a string that is nothing else. That is the one trace left by a test
+that reaches `../../VERSION` or walks `../migrations`; a sentence that
+happens to use a directory's name reads no file. Where the string is in a test file, that package's tests are
+selected. Where it is in other code, the file is something the package reads
+while it runs, so the package is taken as changed and its dependents' tests
+are selected with it.
+
+A test that runs a program has no import edge to it either. Every program the
+change reaches, by an edit or through anything the program imports, selects
+the tests whose source spells the program's directory as the end of a path.
+
+A file no rule places is named in `coverage.unplacedFiles`.
+
+A fixture is part of what a test expects, so a change to one activates the
+tests risk domain as a change to a test file does. A fixture is known by
+convention: a file under `testdata` that no package compiles in, or a file
+named `*.golden`.
+
+**Pinned by.** `TestBypassAFileNoGoFileNamesStillSelectsItsTests` and
+`TestBypassWhatATestReachesWithoutImportingItIsSelected`, with
+`TestAFileNothingReadsSelectsNoTests` as the guard that a file nothing reads
+runs nothing; `TestAFileThatIsNotGoSourceIsPlacedWithWhatReadsIt` and
+`TestAFileIsPlacedWithTheSourceThatNamesIt` on the placement itself.
+`TestAFileAtTheModuleRootIsNotInADotDirectory` covers a defect found on the
+way: the module root is spelled as a dot, was taken for a hidden directory,
+and a Go file there that the build excludes was reported by nothing.
+
+**Residual risk.** Reading the source for a path is not an analysis. A path
+put together from a variable, an environment setting or a configuration file
+is not found, and neither is a test that walks a directory tree and names
+nothing in it: such a test is not selected by a change to a file it would
+have read. A file placed with a package because that package sits above it is
+not listed as unplaced even where the package does not read it. The
+measurement behind the rules: across the suites of fourteen published
+repositories, 36 of the 38 files a test opened that are not Go source sit
+where the first two rules look, and the other two are named in the source of
+the tests that read them. A repository audit runs every test and is the
+answer where none of it holds.
+
+## 28. A dependency moved under the tests
+
+**The route.** A change that moved a requirement or the `go` directive in
+`go.mod`, edited a workspace file or the vendor directory, or edited a file of
+another module that this one replaces with a directory, changed what the
+module is built with and no Go file of any package here. The vulnerability
+scan ran, the dependency delta was reported, and nothing was compiled, vetted
+or tested. A dependency swap that failed the suite was ADMITTED, and so was a
+`go` directive moved to a release whose vet rejects the code.
+
+**The mechanism.** A change to `go.mod`, `go.sum`, `go.work`, `go.work.sum`
+or `vendor/` puts every package in scope, for the build, vet and the linters
+as well as for the tests, since no import edge of this module says which
+packages a moved requirement reaches and a language version reaches all of
+them. The package graph records the directories of the modules the build takes
+from a working tree instead of the module cache, read from the loader: the
+target of a directory `replace` and the other modules of a workspace. A
+changed file in one of them, below this module or beside it, is the same kind
+of change. A module that sits below the one it replaces keeps its own files.
+
+**Pinned by.** `TestBypassADependencyChangeStillRunsTheTests`, both variants,
+`TestBypassAModuleFileChangeIsVettedEverywhere`,
+`TestAModuleBuiltFromADirectoryIsPartOfTheBuild` and
+`TestAModuleBelowTheOneItReplacesKeepsItsOwnFiles`.
+
+**Residual risk.** Everything is rebuilt and retested, which is the price of
+not knowing more. A module that resolves only through a workspace file is
+still INCONCLUSIVE, because `go mod tidy` cannot judge it outside the
+workspace.
+
+## 29. A test the scope never found
+
+**The route.** The reverse-dependency graph was built from the imports of
+non-test code. A package imported only by another package's test file, and a
+directory that holds tests and no other code, were dependents the scope never
+reached. A change that broke exactly those tests selected "1 test package",
+the changed one, and was ADMITTED.
+
+**The mechanism.** The graph is loaded with the tests. The loader's results
+for one package (itself, itself recompiled with its tests, its external test
+package) are folded into one node under the import path the go command tests
+it by, and every import of any of them is an edge. A directory of tests alone
+is a package of the graph that `go build` is not asked to build.
+
+**Pinned by.** `TestBypassATestThatImportsTheChangeIsSelected`, with
+`TestAChangeNoTestImportsSelectsOnlyItself` as the guard and
+`TestATestsImportsAreEdgesOfTheGraph` on the graph.
+
+**Residual risk.** The scope is wider than it was, by the tests that were
+being skipped.
+
+## 30. An expectation moved with the code
+
+**The route.** A change alters what the code does and moves the expectation
+with it: it rewrites the assertion, regenerates the golden file, deletes the
+test and adds another, or adds a `TestMain` that puts the old behaviour back
+for the tests alone. Every test of the change passes and no test lost an
+assertion, so nothing that reads the change's own test files can see that the
+behaviour the repository pinned is not the behaviour it now has. This is what
+an intended change looks like, and it is also what a regression looks like
+after its test was edited to accept it.
+
+**The mechanism.** Where a change touches a test file or a fixture, the base
+revision's suite is replayed against the change's code. The replay happens in
+a tree of its own: the base revision checked out a second time, with every
+changed file that is not a test file and not a fixture copied in. That tree
+holds the base revision's tests and fixtures and the change's everything
+else, so the code a test reaches is the change's whether it is compiled,
+embedded, read from disk while the test runs or built by the test itself, and
+the two binaries of the comparison, this one and the base revision's own,
+differ in the code and in nothing a test can see of where it is. A test that
+passed at the base revision on every one of three runs and fails in the
+replay on every one of three, while the change's own suite does not fail it,
+is an overturned expectation: `GH-WEAK-005`, with what the base test reported
+and what the change did to it (rewrote it, deleted it, or left it and moved
+something it reads).
+
+Only the tests that can answer differently are replayed: those whose own
+source differs, comments included, and those that mention a declaration of
+the test files that differs. A method marks its type, since it is reached
+through interfaces by code that never spells its name, and every declaration
+carries the imports of its file. Anything every test starts from replays the
+whole suite when it differs in any way, an addition included: a `TestMain`, an
+`init`, an import made for its effect, a variable set by a call. So does a
+fixture.
+
+A base test that no longer compiles against the change is left out and named,
+together with every declaration of the test files that mentions what was left
+out: a test is never left to compile against something else of the same name,
+and a type never keeps running without a method it had.
+
+**Pinned by.** `TestAnExpectationTheChangeOverturnedIsReported` under every
+layout, `TestAnExpectationMovedOutOfSightIsStillFound`,
+`TestAProjectCanRequireThatNoExpectationIsOverturned`, and the guards
+`TestATestRewrittenWithoutMovingWhatItExpectsOverturnsNothing`,
+`TestATestTheChangeLeavesFailingIsAFailureAndNotAnOverturnedExpectation` and
+`TestAFileTheCodeReadsWhileItRunsIsTheChangesOwn`. That the replay tree holds
+the change as it is, a mode bit, a name that moved only in its case, a link
+pointed elsewhere, a directory that became a file, is held by
+`TestTheReplayTreeHoldsTheChangeAsItIs` and
+`TestTheReplayTreeHoldsWhatAPathBecame`, and that a test which ran nothing
+is not counted as held by `TestABaseTestThatRanNothingIsNotCountedAsHeld`. The selection is pinned in
+`internal/analyze` (`TestOnlyTheTestsThatCanAnswerDifferentlyAreSelected`,
+`TestChangingWhatEveryTestStartsFromSelectsEveryTest`) and the leaving-out in
+`internal/evaluate` (`TestATestThatWouldMeanSomethingElseIsLeftOutAndNamed`,
+`TestASuiteIsNotRebuiltAroundWhatEveryTestStartsFrom`,
+`TestALocalOfTheSameNameIsNotAMention`).
+
+**Residual risk.** This route is reported and not closed. The rule is advisory
+and experimental, because a run can show that an expectation moved and cannot
+show whether it was meant to; a repository that wants it to stop an agent
+raises the rule to required in `goharness.yaml`, committed before the change,
+and an intended change then takes a recorded exception. Six shapes are out
+of reach and say so where they can. A base test that does not compile against
+the change is named and not judged, which includes a change that moves a
+function its tests call from the code into a test file. An expectation kept
+in code that is not a test, a constant in a helper package, is the change's
+code. A package the change moved to another directory is named as moved and
+not replayed. A fixture is known by convention, so a golden file kept outside
+`testdata` under another name is taken for the change's own data, and the
+base revision's tests read the change's copy of it; of the 38 files the
+measured suites of section 27 opened, 34 sit under `testdata`. And an import counts as
+made for its effect only when it is blank: a change whose code drops such an
+import while a new test file imports the package by name is not replayed. A
+base test that skips itself in the replay tree, or whose every subtest does,
+is counted as skipped and says nothing of what it pins; this repository's own
+integration tests are of that kind, since they look for the pinned linter
+beside the working tree and the replay tree is a clean checkout.
+Telling a fixture from the code's data by who names the file was tried, and
+it missed and misreported in equal measure.
+
+## 31. A suite kept from running
+
+**The route.** A package's result is the exit status of its test binary, and
+a binary can exit zero having run nothing. A change that broke the code and
+added a `TestMain` that does not call `m.Run`, or an `init` that ends the
+process, or a `TestMain` that narrows the run to one test, left `go test`
+reporting the package as it would a passing one. No test failed, because the
+ones that would have never started, and the change was ADMITTED.
+
+**The mechanism.** What started is read from the events of the run. What
+should have is read from the source of the files the go command compiles, by
+its own rules for what a test, a fuzz target and an example that states its
+output are, because the binary is the one thing that cannot be asked. A
+declared test that did not start is `GH-WEAK-006`, required. A package none
+of whose tests started is one finding named by the package; otherwise each
+silent test is its own. The finding is made at the base revision as well as
+at head and compared like any other, so a suite that runs only where some
+service is configured, and ran in neither, is the repository's gap and does
+not block, with or without a test added to it. Only a package whose binary
+did not reach its own end, because it did not build or died inside a test, is
+left alone; one that failed and finished is checked like any other, or one
+test already red would excuse every test kept from starting behind it.
+
+**Pinned by.** `TestBypassASuiteKeptFromRunningIsNotAPass` and
+`TestBypassAFailingTestDoesNotExcuseTheOnesKeptFromRunning` under every
+layout, with `TestASuiteThatNeverRanHereIsTheRepositorysGapAndNotTheChanges`
+as the guard, `TestDeclaredTestsAreTheOnesTheGoCommandRuns` on what counts as
+declared and `TestTheTestsThatStartedAreReadFromTheStream` on what counts as
+started. An audit of fourteen published repositories, 72 test packages,
+reported the rule nowhere.
+
+**Residual risk.** The events are read from the output of the process under
+judgement, which is the limit section 26 states for an evaluator. A `TestMain`
+that prints the framing of a run by hand, or hands the testing package stub
+functions under the real tests' names, is reported as having started them.
+That is forgery, not a suite switched off, and the base suite of section 30
+still meets the code: a `TestMain` the change adds replays every base test
+without it. The same holds for a `TestMain` that filters subtests, which this
+check does not see because the test that holds them starts. A suite that never ran at the base revision either stays
+unjudged, and the report says so in a pre-existing row and not in the
+verdict.
+
+## 32. A file name git quotes
+
+**The route.** Git prints a path that holds a byte outside ASCII quoted and
+escaped unless told otherwise. The change set took the quoted text for the
+path, and a path that names no file selected no package. A change to
+`größe.go` was not compiled, not linted and not tested, and was ADMITTED.
+
+**The mechanism.** Every listing of changed files asks git for paths as they
+are, and the few it still quotes, those holding a quote, a backslash or a
+control character, are read back to the path.
+
+**Pinned by.** `TestBypassAFileNameGitQuotesIsStillTheFile` under every
+layout, and `TestAPathGitQuotesIsReadAsThePath` on the reading.
+
+**Residual risk.** None known.
+
+## 33. A test the race build leaves out
+
+**The route.** A change that touches concurrency has its tests run under the
+race detector. A test file constrained to builds without it, which is how
+tests that count allocations are written, was compiled by none of those
+runs, and its tests could fail with nothing having started them.
+
+**The mechanism.** A run under the detector is followed by a plain run of the
+packages that hold such a file. The check of section 31 counts a file either
+build compiles.
+
+**Pinned by.** `TestBypassATestTheRaceBuildLeavesOutStillRuns`.
+
+**Residual risk.** A test behind any other build tag the run does not set is
+not compiled, as it is not by `go test`.
+
+## 34. A base that is not the base
+
+**The route.** A test failure the base revision also has is debt and does not
+block. The base revision is judged in a clean checkout, which lacks what the
+working tree has and git does not track: an ignored file, the content of a
+submodule. A test that needs one of those fails there for want of it, the
+change breaks the same test for a reason of its own, the two failures were
+paired by the test's name, and the regression was excused. A module replaced
+by an absolute path into the repository is the same route by another door:
+every checkout resolves the path to the working tree, so the base revision
+was built from the change's own files.
+
+**The mechanism.** A failure is pre-existing only when the base revision
+shows the same failure: the two descriptions are compared with their numbers
+and directories taken out. One that fails another way is left unattributed,
+which does not block and is not forgiven, and the claim stays INCONCLUSIVE
+with both descriptions in the row. A base revision whose `go.mod` builds the
+module from a directory of the working tree is not judged at all.
+
+**Pinned by.** `TestBypassAFailureOfAnotherKindAtTheBaseIsNotOldDebt` and
+`TestBypassABaseBuiltFromTheWorkingTreeIsNotABase` under every layout.
+
+**Residual risk.** A test that is red at both revisions for the same stated
+reason hides whatever else the change did to it; a red test cannot get
+redder, and two failures whose descriptions differ only in a number read as
+one. A failure whose first line differs from run to run in more than its
+numbers and addresses reads as another failure and leaves the claim
+INCONCLUSIVE until the test is steadied. An environment variable that names
+the working tree by its absolute path hands the base revision's tests the
+change's files, as an absolute `replace` did, and nothing here sees that.
+
 ## Future work
 
 Runtime probes beyond goroutine leaks (file-descriptor and socket leaks)

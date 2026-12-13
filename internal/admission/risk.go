@@ -87,6 +87,10 @@ type DetectionInput struct {
 	ScopeFiles   []string
 	Contract     TaskContract
 	AllActive    bool
+	// Fixtures names the changed files that only tests read wherever they are
+	// kept: a golden file beside a test is as much a part of what the test
+	// expects as one under testdata.
+	Fixtures []string
 }
 
 // DetectRisks derives the risk profile from the change. Detection errs toward
@@ -111,6 +115,9 @@ func DetectRisks(ctx context.Context, in DetectionInput) (RiskProfile, error) {
 		}
 		if strings.HasSuffix(rel, "_test.go") {
 			activateRisk(&profile, RiskTests, "test file changed: "+rel)
+		}
+		if isFixture(rel) || slices.Contains(in.Fixtures, rel) {
+			activateRisk(&profile, RiskTests, "test fixture changed: "+rel)
 		}
 		if isMigrationPath(rel) {
 			activateRisk(&profile, RiskPersistence, "migration file changed: "+rel)
@@ -142,6 +149,12 @@ func isDependencyFile(rel string) bool {
 		return true
 	}
 	return rel == "vendor/modules.txt" || strings.HasSuffix(rel, "/vendor/modules.txt")
+}
+
+// isFixture reports a file under a testdata directory: what a test reads, and
+// so part of what the test expects, whatever kind of file it is.
+func isFixture(rel string) bool {
+	return strings.Contains("/"+path.Dir(rel)+"/", "/testdata/")
 }
 
 func isMigrationPath(rel string) bool {

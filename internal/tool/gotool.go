@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"go/version"
 	"io"
+	"maps"
 	"os"
 	"runtime"
 	"strconv"
@@ -184,9 +185,52 @@ type testEvent struct {
 	FailedBuild string `json:"FailedBuild"`
 }
 
+// TestRun is what one go test invocation reported.
+type TestRun struct {
+	Failures []TestFailure
+	// Started holds every top-level test go test reported starting, by
+	// package. A test a build declares and this does not hold was started by
+	// nothing: the package's result says nothing about it.
+	Started map[string]map[string]bool
+	// Cut names the packages whose test binary did not reach its own end: it
+	// did not build, or it died inside a test, so the tests after that one
+	// never had the chance to start.
+	Cut map[string]bool
+}
+
+// Ran reports whether a top-level test of a package started.
+func (r *TestRun) Ran(pkg, test string) bool { return r.Started[pkg][test] }
+
+// Merge folds another invocation's report into this one.
+func (r *TestRun) Merge(other TestRun) {
+	r.Failures = append(r.Failures, other.Failures...)
+	for pkg, tests := range other.Started {
+		if r.Started == nil {
+			r.Started = map[string]map[string]bool{}
+		}
+		if r.Started[pkg] == nil {
+			r.Started[pkg] = map[string]bool{}
+		}
+		maps.Copy(r.Started[pkg], tests)
+	}
+	for pkg := range other.Cut {
+		if r.Cut == nil {
+			r.Cut = map[string]bool{}
+		}
+		r.Cut[pkg] = true
+	}
+}
+
 // RunTests runs go test over the given patterns and returns failures. Extra
 // arguments such as -race are appended by the caller.
 func RunTests(ctx context.Context, runner Runner, dir string, patterns, extraArgs []string) ([]TestFailure, error) {
+	run, err := ObserveTests(ctx, runner, dir, patterns, extraArgs)
+	return run.Failures, err
+}
+
+// ObserveTests runs go test over the given patterns and returns the failures
+// together with the tests that started.
+func ObserveTests(ctx context.Context, runner Runner, dir string, patterns, extraArgs []string) (TestRun, error) {
 	// Vet is a separate producer with the full analyzer set; letting go test
 	// re-run its subset would surface vet findings as test failures and would
 	// refuse overlay-injected virtual packages it cannot chdir into.
@@ -205,45 +249,86 @@ func RunTests(ctx context.Context, runner Runner, dir string, patterns, extraArg
 
 	res, err := runner.Run(ctx, Command{Dir: dir, Name: "go", Args: args})
 	if err != nil {
-		return nil, err
+		return TestRun{}, err
 	}
-	failures, parseErr := parseTestJSON(res.Stdout)
+	run, parseErr := parseTestJSON(res.Stdout)
 	if parseErr != nil {
-		return nil, fmt.Errorf("%w (go test exit %d, stderr: %s)",
+		return TestRun{}, fmt.Errorf("%w (go test exit %d, stderr: %s)",
 			parseErr, res.ExitCode, strings.TrimSpace(firstLines(res.Stderr, 10)))
 	}
-	if res.ExitCode != 0 && len(failures) == 0 {
-		return nil, fmt.Errorf("go test exited %d without reporting a failing test: %s",
+	if res.ExitCode != 0 && len(run.Failures) == 0 {
+		return TestRun{}, fmt.Errorf("go test exited %d without reporting a failing test: %s",
 			res.ExitCode, strings.TrimSpace(firstLines(res.Stderr+res.Stdout, 20)))
 	}
-	return failures, nil
+	return run, nil
 }
 
-func parseTestJSON(stdout string) ([]TestFailure, error) {
+func parseTestJSON(stdout string) (TestRun, error) {
 	dec := jsontext.NewDecoder(strings.NewReader(stdout))
-	output := map[string][]string{}
-	var failures []TestFailure
+	events := testEvents{
+		run:    TestRun{Started: map[string]map[string]bool{}, Cut: map[string]bool{}},
+		output: map[string][]string{},
+		closed: map[string]bool{},
+	}
 	for {
 		var ev testEvent
 		if err := json.UnmarshalDecode(dec, &ev); err != nil {
 			if errors.Is(err, io.EOF) {
 				break
 			}
-			return nil, fmt.Errorf("decoding go test JSON: %w", err)
+			return TestRun{}, fmt.Errorf("decoding go test JSON: %w", err)
 		}
-		key := ev.Package + "\x00" + ev.Test
 		switch ev.Action {
+		case "run":
+			events.started(ev)
 		case "output":
-			output[key] = append(output[key], ev.Output)
+			events.wrote(ev)
 		case "fail":
-			failures = append(failures, TestFailure{
-				Package: ev.Package,
-				Test:    ev.Test,
-				Output:  strings.Join(output[key], ""),
-			})
+			events.failed(ev)
 		}
 	}
-	return keepLeafFailures(failures), nil
+	events.run.Failures = keepLeafFailures(events.run.Failures)
+	return events.run, nil
+}
+
+// testEvents folds the events of one go test run into what the run showed.
+type testEvents struct {
+	run    TestRun
+	output map[string][]string
+	// closed holds the packages whose binary wrote its own closing line, which
+	// it does on the way out of m.Run and at no other time.
+	closed map[string]bool
+}
+
+func (e *testEvents) key(ev testEvent) string { return ev.Package + "\x00" + ev.Test }
+
+func (e *testEvents) started(ev testEvent) {
+	// A subtest starts under its parent, which has started already.
+	if ev.Test == "" || strings.Contains(ev.Test, "/") {
+		return
+	}
+	if e.run.Started[ev.Package] == nil {
+		e.run.Started[ev.Package] = map[string]bool{}
+	}
+	e.run.Started[ev.Package][ev.Test] = true
+}
+
+func (e *testEvents) wrote(ev testEvent) {
+	e.output[e.key(ev)] = append(e.output[e.key(ev)], ev.Output)
+	if ev.Test == "" && (ev.Output == "FAIL\n" || ev.Output == "PASS\n") {
+		e.closed[ev.Package] = true
+	}
+}
+
+func (e *testEvents) failed(ev testEvent) {
+	if ev.Test == "" && (ev.FailedBuild != "" || !e.closed[ev.Package]) {
+		e.run.Cut[ev.Package] = true
+	}
+	e.run.Failures = append(e.run.Failures, TestFailure{
+		Package: ev.Package,
+		Test:    ev.Test,
+		Output:  strings.Join(e.output[e.key(ev)], ""),
+	})
 }
 
 // keepLeafFailures drops the package-level failure event when at least one

@@ -18,3 +18,24 @@ func TestHunkHeadersThatWriteNothingAreNotSpans(t *testing.T) {
 		t.Fatalf("spans for the edited file = %v, want one span 19-21", got)
 	}
 }
+
+// TestAPathGitQuotesIsReadAsThePath pins the form a path takes when git
+// cannot print it plainly even with path quoting off: a name holding a quote
+// or a tab. The record is read back to the path, in a status line, a bare
+// listing and a diff header alike.
+func TestAPathGitQuotesIsReadAsThePath(t *testing.T) {
+	entry, ok := parseNameStatus("R100\t\"lib/a \\\"b\\\".go\"\tlib/größe.go")
+	if !ok || entry.OldPath != `lib/a "b".go` || entry.Path != "lib/größe.go" || entry.Status != StatusRenamed {
+		t.Fatalf("entry = %+v, %t; want the rename with both paths as the files are named", entry, ok)
+	}
+	if got := unquoted(`"lib/caf\303\251.txt"`); got != "lib/café.txt" {
+		t.Errorf("unquoted = %q, want the escaped bytes read back", got)
+	}
+	if got := unquoted("lib/plain.go"); got != "lib/plain.go" {
+		t.Errorf("unquoted = %q, want a plain path left alone", got)
+	}
+	spans := parseUnifiedHunks("+++ \"b/lib/a\\tb.go\"\n@@ -1,0 +2,3 @@\n", "")
+	if len(spans["lib/a\tb.go"]) != 1 {
+		t.Errorf("spans = %v, want the hunk under the file's own name", spans)
+	}
+}

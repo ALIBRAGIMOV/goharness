@@ -142,6 +142,25 @@ func TestDoctorReportsTheSkillCopies(t *testing.T) {
 			t.Fatalf("doctor does not report the installed %s copy:\n%s", target.Agent, out)
 		}
 	}
+
+	// A copy from another release is worth a line and a command. It is not a
+	// failure of the verifier, and the doctor does not call the machine
+	// healthy under a line that says it failed.
+	stale := skill.UserTargets(home)[0]
+	current, err := os.ReadFile(stale.Path)
+	if err != nil {
+		t.Fatalf("reading the installed skill: %v", err)
+	}
+	if err := os.WriteFile(stale.Path, append(current, []byte("\nan older release said more here\n")...), 0o600); err != nil {
+		t.Fatalf("ageing the installed skill: %v", err)
+	}
+	code, out, _ := invoke(t, "doctor", "--dir", dir)
+	if !strings.Contains(out, "[warn] agent skill    "+stale.Agent+": outdated") || strings.Contains(out, "[FAIL] agent skill") {
+		t.Fatalf("doctor does not report an outdated skill as a warning:\n%s", out)
+	}
+	if code != cli.ExitAdmitted {
+		t.Fatalf("doctor exit = %d with an outdated skill and nothing else wrong:\n%s", code, out)
+	}
 }
 
 // TestCommittedSkillCopiesMatchTheShippedSkill keeps the repository's own

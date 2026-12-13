@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/ALIBRAGIMOV/goharness/internal/repo"
@@ -233,19 +234,40 @@ func Build(ctx context.Context, git repo.Git, r repo.Repository, base string, or
 // diff already answers from. Without it the two subcommands disagree by exactly
 // the module prefix and the change set carries both coordinate systems at once.
 func listings(cs ChangeSet, r repo.Repository, base string) (statuses, plain [][]string) {
-	untracked := []string{"ls-files", "--others", "--exclude-standard", "--full-name"}
+	untracked := verbatim("ls-files", "--others", "--exclude-standard", "--full-name")
 	if !r.HasCommits {
-		return nil, [][]string{{"ls-files", "--full-name"}, untracked}
+		return nil, [][]string{verbatim("ls-files", "--full-name"), untracked}
 	}
 	statuses = [][]string{
-		{"diff", "--name-status", "--diff-filter=ACMRTD", "HEAD"},
-		{"diff", "--name-status", "--diff-filter=ACMRTD", "--cached", "HEAD"},
+		verbatim("diff", "--name-status", "--diff-filter=ACMRTD", "HEAD"),
+		verbatim("diff", "--name-status", "--diff-filter=ACMRTD", "--cached", "HEAD"),
 	}
 	if cs.HasBase() {
 		statuses = append(statuses,
-			[]string{"diff", "--name-status", "--diff-filter=ACMRTD", base, "HEAD"})
+			verbatim("diff", "--name-status", "--diff-filter=ACMRTD", base, "HEAD"))
 	}
 	return statuses, [][]string{untracked}
+}
+
+// verbatim is a git query that prints a path as it is. Left to its default,
+// git quotes and escapes every path holding a byte outside ASCII, and a quoted
+// path names no file: a change to one selected no package and was judged by
+// nothing. The few paths git still quotes under this setting, those holding a
+// quote, a backslash or a control character, are read back by unquoted.
+func verbatim(args ...string) []string {
+	return append([]string{"-c", "core.quotePath=false"}, args...)
+}
+
+// unquoted reads one path as git printed it, undoing the quoting git applies
+// to a path it cannot print plainly.
+func unquoted(field string) string {
+	if !strings.HasPrefix(field, `"`) {
+		return field
+	}
+	if plain, err := strconv.Unquote(field); err == nil {
+		return plain
+	}
+	return field
 }
 
 // collect runs the listings and records what they name into seen.
@@ -283,7 +305,7 @@ func collect(
 			return fmt.Errorf("listing changed files (git %s): %w", strings.Join(args, " "), err)
 		}
 		for line := range strings.SplitSeq(out, "\n") {
-			record(Entry{Path: line, Status: StatusAdded})
+			record(Entry{Path: unquoted(line), Status: StatusAdded})
 		}
 	}
 	return nil
@@ -334,7 +356,7 @@ func parseNameStatus(line string) (Entry, bool) {
 	if len(fields) < 2 || fields[0] == "" {
 		return Entry{}, false
 	}
-	path := fields[len(fields)-1]
+	path := unquoted(fields[len(fields)-1])
 	switch fields[0][0] {
 	case 'A':
 		return Entry{Path: path, Status: StatusAdded}, true
@@ -344,7 +366,7 @@ func parseNameStatus(line string) (Entry, bool) {
 		if len(fields) < 3 {
 			return Entry{Path: path, Status: StatusAdded}, true
 		}
-		return Entry{Path: path, Status: StatusRenamed, OldPath: fields[len(fields)-2]}, true
+		return Entry{Path: path, Status: StatusRenamed, OldPath: unquoted(fields[len(fields)-2])}, true
 	default:
 		return Entry{Path: path, Status: StatusModified}, true
 	}
@@ -388,7 +410,7 @@ func Hunks(ctx context.Context, git repo.Git, r repo.Repository, base string) (m
 	if r.GitRoot != "" {
 		queryDir = r.GitRoot
 	}
-	out, err := git.Run(ctx, queryDir, "diff", "-U0", "--no-color", base, "--")
+	out, err := git.Run(ctx, queryDir, verbatim("diff", "-U0", "--no-color", base, "--")...)
 	if err != nil {
 		return nil, fmt.Errorf("reading the line ranges of the change (git diff -U0 %s): %w", base, err)
 	}
@@ -421,6 +443,7 @@ func headPath(field, modulePrefix string) string {
 	field = strings.TrimSpace(field)
 	// A tab separates the path from the timestamp some diff producers append.
 	field, _, _ = strings.Cut(field, "\t")
+	field = unquoted(field)
 	if field == "/dev/null" {
 		return ""
 	}

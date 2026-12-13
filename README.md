@@ -211,6 +211,15 @@ report records which applied. A module the base revision does not hold yet,
 because the change created it or nobody has committed it, is judged whole
 against an empty base, and everything in it is new.
 
+What a change reaches is more than its Go files. A package is in scope when
+it, or anything its code or its tests import, was edited; a directory that
+holds only tests counts. A file the build embeds selects the package that
+embeds it. Any other file selects the tests that sit where it can be read
+from and the tests whose source names it, which is also how a test that runs
+a program by its path is found. `go.mod`, `vendor/` and a module replaced by
+a directory put every package in scope. A changed file nothing is built from,
+sits above or names is listed as having chosen no test.
+
 ## What it runs
 
 - **The Go toolchain as the semantic authority:** compilation, `go vet`,
@@ -230,6 +239,16 @@ against an empty base, and everything in it is new.
   rewrite, compiled into the package they judge through a build overlay
   with the change's own test files left out, run on the change and on the
   base revision. A broken one comes back as a record you can replay.
+- **The tests you already had, against the code you now have.** When a
+  change edits a test or a fixture, the base revision is checked out a second
+  time, the change's code is copied in, and the base revision's tests run
+  there beside the base revision's fixtures.
+  A test that passed before and fails there is reported with what the change
+  did to it: rewrote it, deleted it, or regenerated what it reads. An edited
+  expectation, a regenerated golden file and a dropped table row all pass a
+  count of assertions; none of them passes this. Advisory by default, since
+  a run cannot know whether the behaviour was meant to change; one line of
+  policy makes it blocking.
 - **Mutation evidence.** goharness mutates the functions you changed in an
   overlay and checks that a test notices: flipped comparisons, dropped
   errors, a disabled error branch, a disabled cancellation check. By default
@@ -246,7 +265,8 @@ against an empty base, and everything in it is new.
   and control flow rather than from names. Advisory, and it counts what it
   could not follow.
 - **Benchmark evidence** in the packages you edited, at base and head,
-  interleaved so the machine's load cannot masquerade as a regression. A
+  interleaved so the machine's load cannot masquerade as a regression, and a
+  slowdown is measured a second time by itself before it is reported. A
   benchmark that fails at both revisions is skipped and reported; one your
   change broke makes the claim unmeasurable and says which.
 - **Offline vulnerability scanning** with the embedded `golang.org/x/vuln`
@@ -315,6 +335,15 @@ takes nothing in the tree at its word:
   build constraint excludes counts its tests as deleted.
 - **It cannot shrink the change.** An empty diff is `INCONCLUSIVE`, the
   report records how the base was chosen, and no view drops a blocking row.
+- **It cannot change what the tests see without the tests running.** An
+  embedded file, a fixture, a dependency in `go.mod`, a package only a test
+  imports: each selects the tests that observe it.
+- **It cannot move an expectation unseen.** The base revision's tests judge
+  the new code, with the base revision's fixtures, whatever the change did
+  to its own copy of them.
+- **It cannot pass by not running.** A test the build declares that nothing
+  started is a finding: a `TestMain` that never calls `m.Run` exits zero and
+  is not a pass.
 - **It cannot swap the linter or silence the tests through the
   environment.** Binaries are checked against a pinned sha256; subprocesses
   run without `GOFLAGS`, with `GOTOOLCHAIN=local`, and without the

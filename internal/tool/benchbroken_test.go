@@ -2,6 +2,7 @@ package tool
 
 import (
 	"context"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -151,5 +152,37 @@ func TestASplitResultLineIsStillOneSample(t *testing.T) {
 	}
 	if len(stream.results) != len(want) {
 		t.Errorf("results = %+v, want exactly %d benchmarks", stream.results, len(want))
+	}
+}
+
+// TestRunBenchmarksNamedAsksForTheNamedBenchmarksAndNoFamily pins what a second
+// measurement asks the go command for. A sub-benchmark is named level by
+// level, so its siblings are not run with it: asked for through its parent
+// alone, one suspect in a family of forty cost forty measurements a turn. And
+// names of different depth are asked for in separate runs, because a pattern
+// one level deeper than a benchmark selects its children and not the
+// benchmark.
+func TestRunBenchmarksNamedAsksForTheNamedBenchmarksAndNoFamily(t *testing.T) {
+	t.Parallel()
+	runner := &sequenceRunner{results: []Result{{ExitCode: 0, Stdout: measuredBenchStream}}}
+	names := []string{"BenchmarkEncode/comment", "BenchmarkFine", "BenchmarkEncode/bool", "BenchmarkLog/Interface(Object)#01"}
+	run, err := RunBenchmarksNamed(t.Context(), runner, ".", []string{"./lib"}, names)
+	if err != nil {
+		t.Fatalf("RunBenchmarksNamed: %v", err)
+	}
+	var asked []string
+	for _, call := range runner.calls {
+		for i, arg := range call.Args {
+			if arg == "-bench" {
+				asked = append(asked, call.Args[i+1])
+			}
+		}
+	}
+	want := []string{`^(BenchmarkFine)$`, `^(BenchmarkEncode|BenchmarkLog)$/^(Interface\(Object\)|bool|comment)$`}
+	if !slices.Equal(asked, want) {
+		t.Fatalf("asked for %q, want one run a depth: %q", asked, want)
+	}
+	if got := run.Results["BenchmarkFine"]; len(got.Samples) != len(want) {
+		t.Fatalf("the runs were not merged into one result: %+v", run.Results)
 	}
 }

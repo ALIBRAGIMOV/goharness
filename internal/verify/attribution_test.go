@@ -78,3 +78,24 @@ func TestAnInterruptedCheckIsNotAToolFailure(t *testing.T) {
 		t.Fatalf("the reason does not say the run was interrupted: %q", who.reason)
 	}
 }
+
+// TestTwoRunsOfOneFailureReadAlike pins what is taken out of a failing test's
+// description before two of them are compared: what moves between two runs of
+// one failure. A line number, a duration and an address move. The words do
+// not, and a failure with other words is another failure.
+func TestTwoRunsOfOneFailureReadAlike(t *testing.T) {
+	t.Parallel()
+	alike := [][2]string{
+		{"test TestA failed: a_test.go:12: took 1.5s, want under 1s", "test TestA failed: a_test.go:19: took 2.25s, want under 1s"},
+		{"test TestA failed: handle 0x1a41833a2080 leaked", "test TestA failed: handle 0x3c1031c26080 leaked"},
+		{"test TestA failed: open /tmp/base-1/tree/data/x.txt: denied", "test TestA failed: open /home/me/repo/data/x.txt: denied"},
+	}
+	for _, pair := range alike {
+		if !sameFailure(pair[0], pair[1]) {
+			t.Errorf("%q and %q read as two failures", pair[0], pair[1])
+		}
+	}
+	if sameFailure("test TestA failed: open data/x.txt: no such file or directory", "test TestA failed: a_test.go:12: Sum(2, 3) = 6, want 5") {
+		t.Error("a missing file and a wrong sum read as one failure")
+	}
+}

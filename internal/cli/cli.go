@@ -25,7 +25,7 @@ import (
 )
 
 // Version is the harness version recorded in every report.
-const Version = "0.13.0"
+const Version = "0.14.0"
 
 // Exit codes. They are the harness's contract with any caller.
 const (

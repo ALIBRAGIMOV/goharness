@@ -199,6 +199,12 @@ type Coverage struct {
 	// on a change whose suite passed the list is empty and the base ran no
 	// tests at all. Absent when no base comparison happened.
 	BaseTestPackages []string `json:"baseTestPackages"`
+	// UnplacedFiles names the changed files that are not Go source and that no
+	// package is built from, sits at or above, or names in its source. They
+	// chose no test. A file is placed by where it is and by what the source
+	// spells, not by what opens it, so a test that reaches one of these by a
+	// path it puts together while it runs did not run on its account.
+	UnplacedFiles []string `json:"unplacedFiles"`
 }
 
 // Baseline is the burn-down of an acknowledged-debt ledger.
@@ -588,6 +594,7 @@ func buildCoverage(r verify.Result) Coverage {
 		LocalScanNarrowed:    r.Execution.LocalScope != nil,
 		LocalScanPackages:    nonNil(r.Execution.LocalScope),
 		BaseTestPackages:     nonNil(r.BaseTestPackages),
+		UnplacedFiles:        nonNil(r.Execution.Unplaced),
 	}
 }
 

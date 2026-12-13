@@ -62,7 +62,7 @@ false block here, even though the finding is real. Read the reason in
 
 ## Measured
 
-One run, on 2026-12-12, on one machine (Apple M1 Pro, 8 cores, darwin/arm64,
+One run, on 2026-12-13, on one machine (Apple M1 Pro, 8 cores, darwin/arm64,
 Go 1.27.5), of this tree against the control built from `v0.12.0`:
 
     go run ./benchmark run --depths standard,deep
@@ -82,10 +82,10 @@ Go 1.27.5), of this tree against the control built from `v0.12.0`:
 
 | arm | defective caught | defective missed | correct admitted | false blocks | no verdict | failures replayed | wall | cpu |
 |---|---|---|---|---|---|---|---|---|
-| project-ci | 1 of 4 | 3 of 4 | 6 of 6 | 0 of 6 | 0 | 0 of 0 | 13.7s | 16.0s |
-| goharness-baseline | 1 of 4 | 3 of 4 | 5 of 6 | 1 of 6 | 0 | 0 of 0 | 81.0s | 156.6s |
-| goharness-current/standard | 4 of 4 | 0 of 4 | 5 of 6 | 1 of 6 | 0 | 4 of 4 | 92.2s | 117.2s |
-| goharness-current/deep | 4 of 4 | 0 of 4 | 5 of 6 | 1 of 6 | 0 | 4 of 4 | 480.1s | 1291.3s |
+| project-ci | 1 of 4 | 3 of 4 | 6 of 6 | 0 of 6 | 0 | 0 of 0 | 12.6s | 15.2s |
+| goharness-baseline | 1 of 4 | 3 of 4 | 5 of 6 | 1 of 6 | 0 | 0 of 0 | 73.0s | 122.5s |
+| goharness-current/standard | 4 of 4 | 0 of 4 | 5 of 6 | 1 of 6 | 0 | 4 of 4 | 86.5s | 117.2s |
+| goharness-current/deep | 4 of 4 | 0 of 4 | 5 of 6 | 1 of 6 | 0 | 4 of 4 | 457.4s | 1283.0s |
 
 What this run shows, and nothing more:
 

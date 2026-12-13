@@ -204,32 +204,38 @@ func TestADeepRunOffersEveryMutantAndCountsEachOnce(t *testing.T) {
 // TestAMutantOfCodeWhoseTestsAlreadyFailIsNotAKill covers the change whose own
 // test fails as it stands. Every mutant of such code "fails the tests", and
 // none of those failures says a test noticed anything: the count of kills has
-// to stay at zero, and the report has to say why no mutant was judged.
+// to stay at zero, and the report has to say why no mutant was judged. It holds
+// at both depths: the deep run learns the suite is red from its own unmutated
+// run, and the first-kill path from the test evidence the run already has.
 func TestAMutantOfCodeWhoseTestsAlreadyFailIsNotAKill(t *testing.T) {
-	useGolangci(t)
-	f := newFixture(t)
-	f.write("lib/lib.go", cleanLibrary)
-	f.write("lib/lib_test.go", cleanLibraryTest)
-	f.commit("initial")
-	f.write("watched/watched.go", watchedSource)
-	f.write("watched/watched_test.go", strings.Replace(watchedTest, "if !Positive(1) {", "if Positive(1) {", 1))
+	for _, depth := range []verify.Depth{verify.DepthDeep, verify.DepthStandard} {
+		t.Run(string(depth), func(t *testing.T) {
+			useGolangci(t)
+			f := newFixture(t)
+			f.write("lib/lib.go", cleanLibrary)
+			f.write("lib/lib_test.go", cleanLibraryTest)
+			f.commit("initial")
+			f.write("watched/watched.go", watchedSource)
+			f.write("watched/watched_test.go", strings.Replace(watchedTest, "if !Positive(1) {", "if Positive(1) {", 1))
 
-	result := runBehaviour(t, f, verify.Behaviour{Depth: verify.DepthDeep})
-	requireVerdict(t, result, admission.VerdictRejected)
-	m := result.Mutation
-	if m == nil || m.Mutants == 0 {
-		t.Fatalf("mutation = %+v, want mutants of the new predicate", m)
-	}
-	if m.Killed != 0 || m.Ran != 0 || m.NotRun != m.Mutants {
-		t.Errorf("killed %d, ran %d, not run %d of %d; want none judged against tests that fail without them",
-			m.Killed, m.Ran, m.NotRun, m.Mutants)
-	}
-	var said bool
-	for _, u := range result.Unproducible {
-		said = said || strings.Contains(u.Reason, "fail on the change as it stands")
-	}
-	if !said {
-		t.Errorf("unproducible = %+v, want the reason no mutant was judged", result.Unproducible)
+			result := runBehaviour(t, f, verify.Behaviour{Depth: depth})
+			requireVerdict(t, result, admission.VerdictRejected)
+			m := result.Mutation
+			if m == nil || m.Mutants == 0 {
+				t.Fatalf("mutation = %+v, want mutants of the new predicate", m)
+			}
+			if m.Killed != 0 || m.Ran != 0 || m.NotRun != m.Mutants {
+				t.Errorf("killed %d, ran %d, not run %d of %d; want none judged against tests that fail without them",
+					m.Killed, m.Ran, m.NotRun, m.Mutants)
+			}
+			var said bool
+			for _, u := range result.Unproducible {
+				said = said || strings.Contains(u.Reason, "fail on the change as it stands")
+			}
+			if !said {
+				t.Errorf("unproducible = %+v, want the reason no mutant was judged", result.Unproducible)
+			}
+		})
 	}
 }
 

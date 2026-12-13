@@ -24,14 +24,18 @@ type TestBuild struct {
 	// Fuzz compiles with coverage instrumentation, which is what lets the
 	// binary's own fuzzing engine be guided rather than blind.
 	Fuzz bool
+	// EveryError asks the compiler for all the errors in the package rather
+	// than the first ten, for a caller that acts on each of them.
+	EveryError bool
 }
 
 // TestBinary is the result of a build that the toolchain was able to attempt.
 type TestBinary struct {
 	// Built is false when the package or its tests did not compile; Problem is
-	// then what the compiler said.
+	// then the start of what the compiler said, and Output all of it.
 	Built   bool
 	Problem string
+	Output  string
 }
 
 // raceUnsupported are the two ways the go command declines -race: a platform
@@ -62,6 +66,9 @@ func BuildTestBinary(ctx context.Context, runner Runner, build TestBuild) (TestB
 	if build.Overlay != "" {
 		args = append(args, "-overlay", build.Overlay)
 	}
+	if build.EveryError {
+		args = append(args, "-gcflags=-e")
+	}
 	args = append(args, build.Package)
 	res, err := runner.Run(ctx, Command{Dir: build.Dir, Name: "go", Args: args})
 	if err != nil {
@@ -71,7 +78,8 @@ func BuildTestBinary(ctx context.Context, runner Runner, build TestBuild) (TestB
 		if build.Race && raceUnsupported(res.Stderr) {
 			return TestBinary{}, ErrRaceUnsupported
 		}
-		return TestBinary{Problem: strings.TrimSpace(firstLines(res.Stderr+res.Stdout, 20))}, nil
+		output := res.Stderr + res.Stdout
+		return TestBinary{Problem: strings.TrimSpace(firstLines(output, 20)), Output: output}, nil
 	}
 	if _, statErr := os.Stat(build.Output); statErr != nil {
 		if errors.Is(statErr, fs.ErrNotExist) {
@@ -201,4 +209,150 @@ func ParseFuzzLog(output string) FuzzLog {
 		log.FailingInput = match[1]
 	}
 	return log
+}
+
+// SuiteStream is what one run of a test binary reported about every top-level
+// test it ran.
+type SuiteStream struct {
+	// Passed, Failed and Skipped name the top-level tests by result, each once
+	// per completed run and in the order the results were written. A test that
+	// passed with every one of its subtests skipped is among the skipped: the
+	// testing package passes it, and nothing in it ran.
+	Passed  []string
+	Failed  []string
+	Skipped []string
+	// Finished says the binary wrote its closing PASS or FAIL line.
+	Finished bool
+	// Unfinished names the top-level test that had started and had no result
+	// when the output ended: the one a dying process died in. Empty for a
+	// binary that finished, and for one that died between tests.
+	Unfinished string
+}
+
+// ParseSuiteStream reads the standard output of a test binary that ran with
+// -test.v=test2json and collects the result of every top-level test. Like
+// ParseTestStream it reads marked lines only.
+func ParseSuiteStream(stdout string) SuiteStream {
+	var (
+		stream  SuiteStream
+		results []testResult
+	)
+	subtests := map[string]string{}
+	for line := range strings.SplitSeq(stdout, "\n") {
+		frame, marked := strings.CutPrefix(line, frameMarker)
+		if !marked {
+			continue
+		}
+		switch {
+		case frame == "PASS" || frame == "FAIL":
+			stream.Finished = true
+		case topLevel(frame, "=== RUN   ", &stream.Unfinished):
+		case topLevel(frame, "=== CONT  ", &stream.Unfinished):
+		case paused(frame, &stream.Unfinished):
+		default:
+			// A subtest's result is indented when it is printed below its
+			// parent's, and not when it is written as the subtest ends.
+			result, ok := resultOf(strings.TrimLeft(frame, " "))
+			if !ok {
+				continue
+			}
+			if strings.Contains(result.name, "/") {
+				subtests[result.name] = result.outcome
+				continue
+			}
+			results = append(results, result)
+			if stream.Unfinished == result.name {
+				stream.Unfinished = ""
+			}
+		}
+	}
+	if stream.Finished {
+		stream.Unfinished = ""
+	}
+	hollow := ranNothing(subtests)
+	for _, result := range results {
+		switch {
+		case result.outcome == "FAIL":
+			stream.Failed = append(stream.Failed, result.name)
+		case result.outcome == "SKIP", hollow[result.name]:
+			stream.Skipped = append(stream.Skipped, result.name)
+		default:
+			stream.Passed = append(stream.Passed, result.name)
+		}
+	}
+	return stream
+}
+
+// testResult is one result line of a test binary.
+type testResult struct {
+	name    string
+	outcome string
+}
+
+// resultOf reads a "--- PASS: Name (0.00s)" line.
+func resultOf(frame string) (testResult, bool) {
+	for _, outcome := range []string{"PASS", "FAIL", "SKIP"} {
+		rest, ok := strings.CutPrefix(frame, "--- "+outcome+": ")
+		if !ok {
+			continue
+		}
+		name, _, found := strings.Cut(rest, " (")
+		return testResult{name: name, outcome: outcome}, found
+	}
+	return testResult{}, false
+}
+
+// ranNothing returns the top-level tests that have subtests and none that
+// ran: every subtest with no subtests of its own was skipped. A subtest that
+// holds others passes when they all skip, as its parent does, so only the
+// innermost ones say whether anything ran.
+func ranNothing(subtests map[string]string) map[string]bool {
+	holds := map[string]bool{}
+	for name := range subtests {
+		for i, r := range name {
+			if r == '/' {
+				holds[name[:i]] = true
+			}
+		}
+	}
+	skipped, ran := map[string]bool{}, map[string]bool{}
+	for name, outcome := range subtests {
+		if holds[name] {
+			continue
+		}
+		top, _, _ := strings.Cut(name, "/")
+		if outcome == "SKIP" {
+			skipped[top] = true
+		} else {
+			ran[top] = true
+		}
+	}
+	for top := range ran {
+		delete(skipped, top)
+	}
+	return skipped
+}
+
+// topLevel records the name on a frame that starts a top-level test. A
+// subtest's name holds a slash and is not one.
+func topLevel(frame, prefix string, started *string) bool {
+	name, ok := strings.CutPrefix(frame, prefix)
+	if !ok || strings.Contains(name, "/") {
+		return false
+	}
+	*started = strings.TrimSpace(name)
+	return true
+}
+
+// paused clears the test in progress when that test parks itself to run in
+// parallel later. It is not the one a process that ends now ended in.
+func paused(frame string, started *string) bool {
+	name, ok := strings.CutPrefix(frame, "=== PAUSE ")
+	if !ok {
+		return false
+	}
+	if *started == strings.TrimSpace(name) {
+		*started = ""
+	}
+	return true
 }

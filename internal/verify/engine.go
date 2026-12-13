@@ -10,6 +10,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"runtime/debug"
 	"slices"
@@ -104,6 +105,7 @@ type checkOutcome struct {
 	unproducible []admission.Unproducible
 	mutation     *MutationCoverage
 	requirements *RequirementsReport
+	expectations *ExpectationsReport
 	flow         *flow.Stats
 	failure      error
 	skipped      bool
@@ -122,6 +124,7 @@ type runOutput struct {
 	Timings      map[string]time.Duration
 	Mutation     *MutationCoverage
 	Requirements *RequirementsReport
+	Expectations *ExpectationsReport
 	Flow         *flow.Stats
 }
 
@@ -136,6 +139,9 @@ func (o *runOutput) merge(other runOutput) {
 	}
 	if other.Requirements != nil {
 		o.Requirements = other.Requirements
+	}
+	if other.Expectations != nil {
+		o.Expectations = other.Expectations
 	}
 	if o.Timings == nil {
 		o.Timings = map[string]time.Duration{}
@@ -320,6 +326,7 @@ func (e *Engine) runOne(ctx context.Context, check Check, total int) (outcome ch
 	outcome.unproducible = result.unproducible
 	outcome.mutation = result.mutation
 	outcome.requirements = result.requirements
+	outcome.expectations = result.expectations
 	outcome.flow = result.flow
 	outcome.failure = err
 	outcome.blocking = check.ID == admission.ProducerCompile && len(result.evidence) > 0
@@ -361,6 +368,9 @@ func collect(checks []Check, outcomes []checkOutcome) runOutput {
 			}
 			if o.requirements != nil {
 				out.Requirements = o.requirements
+			}
+			if o.expectations != nil {
+				out.Expectations = o.expectations
 			}
 			if o.flow != nil {
 				out.Flow = o.flow
@@ -551,6 +561,10 @@ type Result struct {
 	// nothing about behaviour beyond what the repository's own tests assert, and
 	// the report has to be able to say that.
 	Requirements *RequirementsReport
+	// Expectations is what the base revision's own tests said about the
+	// change's code, nil when the change touched no test and no fixture, or
+	// had no base revision to take tests from.
+	Expectations *ExpectationsReport
 	// BaseTestPackages names the test packages the base revision ran, which are
 	// exactly the ones whose head evidence a base result can reclassify, and
 	// empty when head's suite passed. A base that ran less than head has to say
@@ -992,7 +1006,7 @@ func (e *Engine) execute(ctx context.Context, in executeInput) (_ runOutput, err
 		root: in.repository.Root, modulePath: in.repository.ModulePath,
 		change: in.change, mode: in.mode,
 		contract: in.contract, config: in.config, repositoryWide: repositoryWide,
-		narrow: baseAvailable,
+		narrow: baseAvailable, outside: outsideModule(in.repository, in.change),
 	})
 	if err != nil {
 		return runOutput{}, err
@@ -1042,7 +1056,18 @@ func (e *Engine) execute(ctx context.Context, in executeInput) (_ runOutput, err
 		out = withoutABase(out)
 	}
 	in.result.Requirements = out.Requirements
+	in.result.Expectations = out.Expectations
 	return out, nil
+}
+
+// outsideModule returns the changed files the repository holds outside the
+// module, as absolute paths.
+func outsideModule(r repo.Repository, cs change.ChangeSet) []string {
+	out := make([]string, 0, len(cs.OutsideModule))
+	for _, repoPath := range cs.OutsideModule {
+		out = append(out, filepath.Join(r.GitRoot, filepath.FromSlash(repoPath)))
+	}
+	return out
 }
 
 // planHead detects the risks of the change, builds the obligation set they
@@ -1056,6 +1081,7 @@ func (e *Engine) planHead(
 		ScopeFiles:   head.files,
 		Contract:     in.contract,
 		AllActive:    in.mode == ModeAudit,
+		Fixtures:     slices.Sorted(maps.Keys(head.inputs.Fixtures)),
 	})
 	if err != nil {
 		return admission.VerificationPlan{}, err
@@ -1208,6 +1234,23 @@ func (e *Engine) compareWithBase(
 		return err
 	}
 	defer func() { err = errors.Join(err, baseTarget.close()) }()
+	if dir, reads := baseTarget.graph.LocalModuleWithin(in.repository.GitRoot, wt.Dir); reads {
+		// A go.mod that names a directory of the repository by its absolute
+		// path names the working tree's copy from any checkout. The base
+		// revision is then built from the change's own files, and whatever
+		// the change broke there reads as broken before it.
+		reason := "the base revision builds this module from " + dir + ", a directory of the working tree " +
+			"that its go.mod names by an absolute path, so it cannot be built apart from the change"
+		out.Failures = append(out.Failures, CheckFailure{
+			CheckID: admission.ProducerCompile, Tool: "go build", Reason: "at the base revision: " + reason,
+			Hint: "name the directory by a path relative to the module, which means the same in every checkout",
+		})
+		out.Unproducible = append(out.Unproducible, admission.Unproducible{
+			Kind: admission.KindBaseComparison, Reason: reason,
+			Remedy: "replace the module by a relative path, then run verify again",
+		})
+		return nil
+	}
 	baseTarget.analyzeOpts = headTarget.analyzeOpts
 	// The base runs its tests the way head ran them, leak detector included:
 	// a leak head found in a package the base also leaks in is pre-existing
@@ -1247,14 +1290,17 @@ func (e *Engine) conclude(
 	sides comparisonInput, out *runOutput,
 ) error {
 	cmp := evidence.Compare(sides.baseEvidence, out.Evidence)
-	merged := slices.Concat(cmp.New, cmp.Preexisting, cmp.Fixed)
+	preexisting, unlike := failingAlike(sides.baseEvidence, cmp.Preexisting)
+	out.Unproducible = append(out.Unproducible, unlike...)
+	merged := slices.Concat(cmp.New, preexisting, cmp.Fixed)
 	evidence.SortPresentation(merged)
 	out.Evidence = merged
 	in.result.BaseCompared = true
 
 	e.phase = "comparison"
 	comparator := &comparison{
-		engine: e, head: sides.head, base: sides.base,
+		engine: e, head: sides.head, base: sides.base, failing: failingTests(out.Evidence),
+		outside: in.change.OutsideModule,
 		mutationRequired: slices.ContainsFunc(plan.Obligations, func(o admission.RequiredEvidence) bool {
 			return o.Kind == admission.KindMutationSignal
 		}),
@@ -1269,6 +1315,77 @@ func (e *Engine) conclude(
 	evidence.SortPresentation(out.Evidence)
 	return nil
 }
+
+// failingAlike takes back the word pre-existing from every test failure that
+// the base revision does not show failing the same way.
+//
+// A test that fails at both revisions is paired by its name, and the pairing
+// says the failure is old debt. That holds when it is the same failure. The
+// base revision is judged in a clean checkout, which lacks whatever the
+// working tree has that git does not track: an ignored file, the content of a
+// submodule. A test that needs one of those fails there for want of it, and a
+// change that breaks the same test then inherits the excuse. Such a row is
+// left unattributed: it does not block and it is not forgiven, and its claim
+// stays inconclusive until the test passes at the base revision or fails
+// there as it does here.
+func failingAlike(base, preexisting []evidence.Evidence) ([]evidence.Evidence, []admission.Unproducible) {
+	before := make(map[string]string, len(base))
+	for _, e := range base {
+		if e.RuleID == policy.RuleTestFailure {
+			before[e.Fingerprint] = e.Message
+		}
+	}
+	var unlike []string
+	out := slices.Clone(preexisting)
+	for i := range out {
+		e := &out[i]
+		was, paired := before[e.Fingerprint]
+		if e.RuleID != policy.RuleTestFailure || !paired || sameFailure(was, e.Message) {
+			continue
+		}
+		e.State = evidence.StateUnattributed
+		e.Message += " (at the base revision it fails another way: " + was + ")"
+		unlike = append(unlike, strings.TrimPrefix(e.Identity, policy.RuleTestFailure+" "))
+	}
+	if len(unlike) == 0 {
+		return out, nil
+	}
+	return out, []admission.Unproducible{{
+		Kind: admission.KindBaseComparison,
+		Reason: fmt.Sprintf("%d test(s) fail at the base revision and here in different ways, so nothing shows "+
+			"that the failure here predates the change: %s", len(unlike), strings.Join(unlike, ", ")),
+		Remedy: "make the named tests pass at the base revision in a clean checkout, where a file git does not " +
+			"track, an ignored file and a submodule's content are absent, or repair them here",
+	}}
+}
+
+// sameFailure reports whether two descriptions of a failing test read alike
+// once what moves between two runs of one failure is taken out: numbers, and
+// the directories of any path.
+func sameFailure(a, b string) bool {
+	return failureShape(a) == failureShape(b)
+}
+
+func failureShape(message string) string {
+	var out strings.Builder
+	for field := range strings.FieldsSeq(message) {
+		if i := strings.LastIndexAny(field, `/\`); i >= 0 {
+			field = field[i+1:]
+		}
+		// An address is a number written with letters.
+		field = hexNumber.ReplaceAllString(field, "")
+		for _, r := range field {
+			if r < '0' || r > '9' {
+				out.WriteRune(r)
+			}
+		}
+		out.WriteByte(' ')
+	}
+	return out.String()
+}
+
+// hexNumber matches a hexadecimal literal as a program prints an address.
+var hexNumber = regexp.MustCompile(`0[xX][0-9a-fA-F]+`)
 
 // compareWithEmptyBase judges a module the base revision does not hold.
 //
@@ -1302,10 +1419,10 @@ func (e *Engine) compareWithEmptyBase(
 // baseTestScope names the test packages the base revision has to run.
 //
 // A base test result is consumed by exactly one thing: the comparison that
-// decides whether a head test failure or goroutine leak already existed. A
-// test that passes at head produces no row, so its base result cannot move a
-// verdict, and a failure only the base had would be credit rather than a
-// block. Running the whole closure at base therefore paid for the most
+// decides whether a head test failure, a goroutine leak, or a test that did
+// not run already existed. A test that passes at head produces no row, so its
+// base result cannot move a verdict, and a failure only the base had would be
+// credit rather than a block. Running the whole closure at base therefore paid for the most
 // expensive check in the run twice to learn nothing the verdict uses; on this
 // repository the second race run was six minutes of thirteen, and the reason
 // two releases failed their own gate on a ten-minute budget.
@@ -1320,7 +1437,8 @@ func baseTestScope(items []evidence.Evidence, cs change.ChangeSet, head *target)
 		if e.Package == "" {
 			continue
 		}
-		if e.RuleID == policy.RuleTestFailure || e.RuleID == policy.RuleGoroutineLeak {
+		switch e.RuleID {
+		case policy.RuleTestFailure, policy.RuleGoroutineLeak, policy.RuleTestNotRun:
 			set[e.Package] = true
 		}
 	}
@@ -1540,6 +1658,9 @@ type targetInput struct {
 	// every finding is the change's to answer for and skipping a directory would
 	// be skipping evidence.
 	narrow bool
+	// outside are the changed files the repository holds outside this module,
+	// as absolute paths.
+	outside []string
 }
 
 func (e *Engine) buildTarget(ctx context.Context, in targetInput) (*target, ExecutionPlan, error) {
@@ -1550,6 +1671,7 @@ func (e *Engine) buildTarget(ctx context.Context, in targetInput) (*target, Exec
 	lintScope, testScope := scopeFor(in.mode)
 
 	var lintPkgs, testPkgs []string
+	var inputs change.Inputs
 	switch {
 	case in.restrict != nil:
 		lintPkgs = withPackages(graph.PatternsFor(in.restrict.lint), graph.SeedPackages(in.restrict.renamedFrom))
@@ -1559,8 +1681,16 @@ func (e *Engine) buildTarget(ctx context.Context, in targetInput) (*target, Exec
 		testPkgs = graph.Packages()
 	default:
 		seeds := graph.SeedPackages(in.change.GoFiles())
+		inputs = graph.InputsFor(in.change.Entries, in.outside)
 		lintPkgs = graph.Affected(seeds, lintScope)
-		testPkgs = graph.Affected(seeds, testScope)
+		// What the module is built with decides what the compiler accepts
+		// and what vet and the linters see in every package, not only what
+		// the tests observe: a go directive moved one release changes vet's
+		// answer in code nobody edited.
+		if inputs.Module {
+			lintPkgs = graph.Packages()
+		}
+		testPkgs = testScopeOf(graph, seeds, inputs, testScope)
 	}
 	files, err := graph.FilesFor(lintPkgs)
 	if err != nil {
@@ -1581,13 +1711,31 @@ func (e *Engine) buildTarget(ctx context.Context, in targetInput) (*target, Exec
 		files: files, judged: partition.judged, exemptFiles: partition.exempt,
 		generatedFiles: partition.generated,
 		changed:        in.change.GoFiles(), contract: in.contract, isBase: in.isBase,
+		inputs: inputs,
 	}
 	t.localScope, t.moduleChanged = localScopeFor(in)
 	plan := ExecutionPlan{
 		Mode: in.mode, Packages: lintPkgs, Files: partition.judged, Tests: testPkgs,
-		LocalScope: t.localScope,
+		LocalScope: t.localScope, Unplaced: inputs.Unplaced,
 	}
 	return t, plan, nil
+}
+
+// testScopeOf is the packages whose tests a change has to answer to.
+//
+// The Go files of a change reach a package through the import graph, and so
+// does a file a package is compiled from. A fixture reaches only the tests that
+// open it. A change to what the module is built with reaches every package,
+// because the edge it moved is one the import graph of this module does not
+// hold: which code an import path names.
+func testScopeOf(graph change.PackageGraph, seeds []string, inputs change.Inputs, scope change.Scope) []string {
+	if inputs.Module {
+		return graph.Packages()
+	}
+	affected := graph.Affected(withPackages(seeds, inputs.Built), scope)
+	// A test that runs a program has no import edge to it, and what it runs
+	// is the program as built from everything the change reached.
+	return withPackages(withPackages(affected, inputs.Read), graph.ProgramReaders(affected))
 }
 
 // withPackages merges two package path lists into one sorted set.

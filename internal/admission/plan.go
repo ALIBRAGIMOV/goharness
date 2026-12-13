@@ -33,6 +33,7 @@ const (
 	ProducerAPICompat    = "api-compat"
 	ProducerMaintainable = "maintainability-delta"
 	ProducerAntiWeaken   = "anti-weakening"
+	ProducerBaseSuite    = "base-suite"
 	ProducerMutation     = "mutation"
 	ProducerBenchmark    = "benchmark"
 )
@@ -213,6 +214,10 @@ func addRiskObligations(plan *VerificationPlan, in PlanInput, add addFunc) {
 	}
 	if risks.Has(RiskTests) && compared {
 		add(KindAntiWeakening, ProducerAntiWeaken, DimTestEffectiveness, "the change edits tests")
+		// The shape of a test says whether it can still fail. Only running the
+		// test the base revision had says whether what it expected still holds.
+		add(KindPinnedExpectations, ProducerBaseSuite, DimTestEffectiveness,
+			"the change edits tests or the fixtures they read")
 	}
 	switch {
 	case !in.BaseAvailable:
@@ -270,6 +275,7 @@ func checksFor(obligations []RequiredEvidence, compared bool) []PlannedCheck {
 		ProducerAPICompat:    {ID: ProducerAPICompat, Tool: "go/types", NeedsBase: true},
 		ProducerMaintainable: {ID: ProducerMaintainable, Tool: "goharness", NeedsBase: true},
 		ProducerAntiWeaken:   {ID: ProducerAntiWeaken, Tool: "goharness", NeedsBase: true},
+		ProducerBaseSuite:    {ID: ProducerBaseSuite, Tool: "go test -overlay", NeedsBase: true},
 		ProducerMutation:     {ID: ProducerMutation, Tool: "go test -overlay", NeedsBase: true},
 		ProducerBenchmark:    {ID: ProducerBenchmark, Tool: "go test -bench", NeedsBase: true},
 	}

@@ -83,6 +83,8 @@ func nativeDimensions() map[string]Dimension {
 		policy.RuleSkipAdded:           DimTestEffectiveness,
 		policy.RuleTestDeleted:         DimTestEffectiveness,
 		policy.RuleToleranceWidened:    DimTestEffectiveness,
+		policy.RuleExpectationMoved:    DimTestEffectiveness,
+		policy.RuleTestNotRun:          DimTestEffectiveness,
 		policy.RuleMutantsSurvived:     DimTestEffectiveness,
 		policy.RuleMutantUnnoticed:     DimTestEffectiveness,
 		policy.RuleMutantSurvived:      DimTestEffectiveness,

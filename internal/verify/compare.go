@@ -28,6 +28,13 @@ type comparison struct {
 	// rather than as a probe, so a search in which no test notices anything
 	// fails the claim instead of advising.
 	mutationRequired bool
+	// failing holds the identity of every test failure the candidate's own
+	// suite reported. A test that fails there is already a finding, and the
+	// producers that ask what else is true of it need to know.
+	failing map[string]bool
+	// outside names the changed files the repository holds outside this
+	// module, by their path below the repository root.
+	outside []string
 }
 
 func (c *comparison) checksFor(planned []admission.PlannedCheck) []Check {
@@ -35,6 +42,7 @@ func (c *comparison) checksFor(planned []admission.PlannedCheck) []Check {
 		admission.ProducerAPICompat:    c.runAPICompat,
 		admission.ProducerMaintainable: c.runMaintainability,
 		admission.ProducerAntiWeaken:   c.runAntiWeakening,
+		admission.ProducerBaseSuite:    c.runBaseSuite,
 		admission.ProducerMutation:     c.runMutation,
 		admission.ProducerBenchmark:    c.runBenchmarks,
 		admission.ProducerDependency:   c.runDependencies,
@@ -179,15 +187,176 @@ func (c *comparison) runBenchmarks(ctx context.Context) (checkResult, error) {
 		}
 		result.unproducible = unmeasurableBench(reason, benchRemedy)
 	}
+	suspects := map[string]float64{}
 	for _, name := range common {
-		base, head := baseRun.Results[name], headRun.Results[name]
-		if short, ok := undersampled(name, base, head); ok {
+		pair := benchPair{base: baseRun.Results[name], head: headRun.Results[name]}
+		if short, ok := undersampled(name, pair, tool.BenchSamples); ok {
 			result.unproducible = append(result.unproducible, short)
 			continue
 		}
-		result.evidence = append(result.evidence, c.compareBenchmark(name, base, head)...)
+		budget := c.head.contract.BudgetFor(name)
+		if _, slower := timeRegression(pair.base, pair.head, budget.MaxTimeIncreasePercent); slower {
+			suspects[name] = budget.MaxTimeIncreasePercent
+		}
+		result.evidence = append(result.evidence, c.allocEvidence(name, pair, budget.MaxAllocIncreasePercent)...)
+	}
+	slower, short, err := c.confirmSlowdowns(ctx, basePatterns, patterns, suspects)
+	if err != nil {
+		return checkResult{}, err
+	}
+	result.unproducible = append(result.unproducible, short...)
+	for _, s := range slower {
+		baseFastest, baseSlowest := s.pair.base.RangeNs()
+		headFastest, headSlowest := s.pair.head.RangeNs()
+		result.evidence = append(result.evidence, c.head.engine.Policy.Decorate(c.head.newEvidence(
+			policy.RuleBenchTimeDelta, "go test -bench", tool.GoVersion(),
+			evidence.SeverityError, "", 0, 0, "",
+			fmt.Sprintf("%s slowed by %.1f%% past the %.0f%% budget: measured again by itself, every head sample "+
+				"(%.0f to %.0f ns/op) is slower than every base sample (%.0f to %.0f ns/op)",
+				s.name, s.rise, s.budget, headFastest, headSlowest, baseFastest, baseSlowest))))
 	}
 	return result, nil
+}
+
+// benchPair is one benchmark as measured at both revisions.
+type benchPair struct {
+	base, head tool.BenchResult
+}
+
+// slowdown is a benchmark two measurements found slower past its budget.
+type slowdown struct {
+	name         string
+	rise, budget float64
+	// pair holds the second measurement, the one taken under like conditions.
+	pair benchPair
+}
+
+// confirmRounds bounds how often a benchmark is measured again before its
+// samples are called too spread to say.
+const confirmRounds = 3
+
+// confirmSlowdowns measures again, by themselves, the benchmarks a first
+// sampling found slower. It returns the ones that are slower there too, and
+// names the ones no measurement could settle.
+//
+// The first sampling runs every benchmark of the changed packages at one
+// revision and then at the other, beside the run's other checks. Tens of
+// seconds pass between a benchmark's two turns, and among enough benchmarks
+// one meets the machine's load at head on every turn and at base on none: on
+// the history of fourteen published libraries the rule fired in seven commits
+// and in six of them not on a second run. So the first sampling raises the
+// question. Run alone, a turn takes about a second and both revisions see the
+// same load; a benchmark is measured there until the measurement says slower
+// or within the budget. suspects maps each name to its budget.
+func (c *comparison) confirmSlowdowns(
+	ctx context.Context, basePatterns, headPatterns []string, suspects map[string]float64,
+) ([]slowdown, []admission.Unproducible, error) {
+	var (
+		slower []slowdown
+		short  []admission.Unproducible
+	)
+	pending := slices.Sorted(maps.Keys(suspects))
+	spread := map[string]benchPair{}
+	for round := 0; round < confirmRounds && len(pending) > 0; round++ {
+		measured, err := c.measureAlone(ctx, basePatterns, headPatterns, pending)
+		if err != nil {
+			return nil, nil, err
+		}
+		var unsettled []string
+		for _, name := range pending {
+			pair := measured[name]
+			if missing, ok := undersampled(name, pair, tool.BenchConfirmSamples); ok {
+				short = append(short, missing)
+				continue
+			}
+			rise, said := slowerAlone(pair, suspects[name])
+			c.engine.Logger.Info("benchmark measured again", "name", name, "says", string(said), "risePercent", rise)
+			switch said {
+			case saysSlower:
+				slower = append(slower, slowdown{name: name, rise: rise, budget: suspects[name], pair: pair})
+			case saysSpread:
+				unsettled = append(unsettled, name)
+				spread[name] = pair
+			case saysWithin:
+			}
+		}
+		pending = unsettled
+	}
+	for _, name := range pending {
+		baseFastest, baseSlowest := spread[name].base.RangeNs()
+		headFastest, headSlowest := spread[name].head.RangeNs()
+		short = append(short, admission.Unproducible{
+			Kind: admission.KindBenchDelta,
+			Reason: fmt.Sprintf("%s was slower in the first sampling, and measured again by itself %d times its samples "+
+				"stayed too spread to say whether it is (last: base %.0f to %.0f ns/op, head %.0f to %.0f ns/op)",
+				name, confirmRounds, baseFastest, baseSlowest, headFastest, headSlowest),
+			Remedy: "run verify again while the machine is doing less; what is in doubt is the measurement",
+		})
+	}
+	return slower, short, nil
+}
+
+// measureAlone takes one measurement of the named benchmarks and no others,
+// alternating between the two revisions.
+func (c *comparison) measureAlone(
+	ctx context.Context, basePatterns, headPatterns, names []string,
+) (map[string]benchPair, error) {
+	base, head := map[string]tool.BenchResult{}, map[string]tool.BenchResult{}
+	for range tool.BenchConfirmSamples {
+		baseSample, err := tool.RunBenchmarksNamed(ctx, c.engine.Runner, c.base.root, basePatterns, names)
+		if err != nil {
+			return nil, err
+		}
+		headSample, err := tool.RunBenchmarksNamed(ctx, c.engine.Runner, c.head.root, headPatterns, names)
+		if err != nil {
+			return nil, err
+		}
+		tool.MergeBenchResults(base, baseSample.Results)
+		tool.MergeBenchResults(head, headSample.Results)
+	}
+	out := make(map[string]benchPair, len(names))
+	for _, name := range names {
+		out[name] = benchPair{base: base[name], head: head[name]}
+	}
+	return out, nil
+}
+
+// said is what one measurement of a benchmark alone says about a slowdown.
+type said string
+
+const (
+	// saysSlower: every head sample is slower than every base sample, and the
+	// medians are apart by more than the budget.
+	saysSlower said = "slower"
+	// saysWithin: the medians are within the budget of each other, so the
+	// first sampling met load and not a change.
+	saysWithin said = "within"
+	// saysSpread: the medians are apart by more than the budget and the
+	// samples of the two sides overlap. That neither confirms the slowdown nor
+	// clears it, and counting it as either would be a guess.
+	saysSpread said = "spread"
+)
+
+// slowerAlone reads one measurement of a benchmark taken alone.
+//
+// The first sampling puts the budget on its worst pairing because its two
+// sides are measured under different conditions, and spread is all it has to
+// tell load from change. Here the sides alternate a second apart, so on code
+// that did not change any ordering of the samples is as likely as another,
+// and all of one side below all of the other is one ordering in 252. That
+// settles whether there is a difference; the budget then applies to its
+// size, which the medians say. Asking the worst pairing to clear the budget a
+// second time lost a slowdown of a third on a busy machine.
+func slowerAlone(pair benchPair, budgetPercent float64) (float64, said) {
+	rise, over := regression(pair.base.MedianNs(), pair.head.MedianNs(), budgetPercent)
+	if !over {
+		return rise, saysWithin
+	}
+	_, baseSlowest := pair.base.RangeNs()
+	if headFastest, _ := pair.head.RangeNs(); headFastest > baseSlowest {
+		return rise, saysSlower
+	}
+	return rise, saysSpread
 }
 
 // undersampled reports a benchmark that came back with fewer samples than were
@@ -195,14 +364,14 @@ func (c *comparison) runBenchmarks(ctx context.Context) (checkResult, error) {
 // samples, and one sample has none: it would let a single reading taken while
 // the machine was busy decide a verdict. A sample goes missing only when a run
 // produced no measurement for it, which is a fact about the run and is said.
-func undersampled(name string, base, head tool.BenchResult) (admission.Unproducible, bool) {
-	if len(base.Samples) >= tool.BenchSamples && len(head.Samples) >= tool.BenchSamples {
+func undersampled(name string, pair benchPair, taken int) (admission.Unproducible, bool) {
+	if len(pair.base.Samples) >= taken && len(pair.head.Samples) >= taken {
 		return admission.Unproducible{}, false
 	}
 	return admission.Unproducible{
 		Kind: admission.KindBenchDelta,
 		Reason: fmt.Sprintf("%s produced %d of %d samples at the base revision and %d at head, "+
-			"too few to tell the change from the machine", name, len(base.Samples), tool.BenchSamples, len(head.Samples)),
+			"too few to tell the change from the machine", name, len(pair.base.Samples), taken, len(pair.head.Samples)),
 		Remedy: "run verify again; if the count stays short, the benchmark's output is not being read and that is a fault to report",
 	}, true
 }
@@ -247,30 +416,19 @@ func unmeasurableBench(reason, remedy string) []admission.Unproducible {
 	}
 }
 
-func (c *comparison) compareBenchmark(name string, base, head tool.BenchResult) []evidence.Evidence {
-	budget := c.head.contract.BudgetFor(name)
-	var out []evidence.Evidence
-
-	if timeRise, regressed := timeRegression(base, head, budget.MaxTimeIncreasePercent); regressed {
-		baseFastest, baseSlowest := base.RangeNs()
-		headFastest, headSlowest := head.RangeNs()
-		out = append(out, c.head.engine.Policy.Decorate(c.head.newEvidence(
-			policy.RuleBenchTimeDelta, "go test -bench", tool.GoVersion(),
-			evidence.SeverityError, "", 0, 0, "",
-			fmt.Sprintf("%s slowed by %.1f%% past the %.0f%% budget: every head sample (%.0f to %.0f ns/op) is slower than every base sample (%.0f to %.0f ns/op)",
-				name, timeRise, budget.MaxTimeIncreasePercent,
-				headFastest, headSlowest, baseFastest, baseSlowest))))
+// allocEvidence reports a benchmark whose allocations rose past the budget.
+// Allocation counts do not move with the machine's load, so one sampling
+// settles them.
+func (c *comparison) allocEvidence(name string, pair benchPair, budgetPercent float64) []evidence.Evidence {
+	rise, regressed := regression(pair.base.MedianAllocs(), pair.head.MedianAllocs(), budgetPercent)
+	if !regressed {
+		return nil
 	}
-	if allocRise, regressed := regression(base.MedianAllocs(), head.MedianAllocs(),
-		budget.MaxAllocIncreasePercent); regressed {
-		out = append(out, c.head.engine.Policy.Decorate(c.head.newEvidence(
-			policy.RuleBenchAllocDelta, "go test -bench", tool.GoVersion(),
-			evidence.SeverityError, "", 0, 0, "",
-			fmt.Sprintf("%s allocations rose by %.1f%% (%.0f to %.0f allocs/op), past the %.0f%% budget",
-				name, allocRise, base.MedianAllocs(), head.MedianAllocs(),
-				budget.MaxAllocIncreasePercent))))
-	}
-	return out
+	return []evidence.Evidence{c.head.engine.Policy.Decorate(c.head.newEvidence(
+		policy.RuleBenchAllocDelta, "go test -bench", tool.GoVersion(),
+		evidence.SeverityError, "", 0, 0, "",
+		fmt.Sprintf("%s allocations rose by %.1f%% (%.0f to %.0f allocs/op), past the %.0f%% budget",
+			name, rise, pair.base.MedianAllocs(), pair.head.MedianAllocs(), budgetPercent)))}
 }
 
 // timeRegression reports a benchmark that got slower by more than its budget

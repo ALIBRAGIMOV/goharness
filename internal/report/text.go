@@ -193,6 +193,26 @@ func writeScope(b *strings.Builder, r verify.Result) {
 		fmt.Fprintf(b, "scope: %d changed files, no base revision available, %d packages\n",
 			len(r.Change.Files), len(r.Execution.Packages))
 	}
+	if outside := r.Change.OutsideModule; len(outside) > 0 {
+		fmt.Fprintf(b, "the change also touches %d file(s) outside the module: %s\n",
+			len(outside), firstFew(outside, maxUnplacedShown))
+	}
+	if unplaced := r.Execution.Unplaced; len(unplaced) > 0 {
+		fmt.Fprintf(b, "no test was chosen for %d changed file(s) that no package is built from, sits above or names: %s\n",
+			len(unplaced), firstFew(unplaced, maxUnplacedShown))
+	}
+}
+
+// maxUnplacedShown keeps the line about unplaced files to one line; the JSON
+// document carries all of them.
+const maxUnplacedShown = 4
+
+// firstFew joins the first n items and says how many it left out.
+func firstFew(items []string, n int) string {
+	if len(items) <= n {
+		return strings.Join(items, ", ")
+	}
+	return fmt.Sprintf("%s, and %d more", strings.Join(items[:n], ", "), len(items)-n)
 }
 
 // baseModuleNote says what the base revision held of the module when that was
@@ -233,7 +253,7 @@ func writeCounts(b *strings.Builder, p Palette, r verify.Result, scope Scope) {
 	if n := UnattributedCount(r.Evidence); n > 0 {
 		fmt.Fprintf(b, "%s\n", p.warn(fmt.Sprintf(
 			"unattributed: %d required finding(s) off the lines this change wrote; the base revision "+
-				"could not be judged, so they are neither blamed on the change nor forgiven", n)))
+				"does not settle whose they are, so they are neither blamed on the change nor forgiven", n)))
 	}
 	writeSlowestChecks(b, p, r)
 	writeMutation(b, p, r)

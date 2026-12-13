@@ -99,7 +99,11 @@ const (
 	KindMigrationOrder    EvidenceKind = "migration-order"
 	KindAPICompat         EvidenceKind = "api-compat"
 	KindAntiWeakening     EvidenceKind = "anti-weakening"
-	KindMutationSignal    EvidenceKind = "mutation-signal"
+	// KindPinnedExpectations is the base revision's own tests, with the
+	// fixtures they had there, run against the change's code. It is what tells
+	// a test that was edited from a test whose expectation was overturned.
+	KindPinnedExpectations EvidenceKind = "pinned-expectations"
+	KindMutationSignal     EvidenceKind = "mutation-signal"
 	// KindMutationProbe is the mutation check run on a change that edits code
 	// and no test with it. It looks for the same thing as the signal and holds
 	// nothing to account: what it finds is advice.
@@ -152,7 +156,7 @@ func bases() map[EvidenceKind]Basis {
 	out := map[EvidenceKind]Basis{}
 	for _, kind := range []EvidenceKind{
 		KindTestsPass, KindAcceptance, KindRequirements, KindRaceClean, KindLeakClean,
-		KindMutationSignal, KindMutationProbe, KindBenchDelta, KindAllocDelta,
+		KindMutationSignal, KindMutationProbe, KindBenchDelta, KindAllocDelta, KindPinnedExpectations,
 	} {
 		out[kind] = BasisObserved
 	}

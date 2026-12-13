@@ -162,7 +162,8 @@ func TestParseTestJSONKeepsOnlyLeafFailures(t *testing.T) {
 		`{"Action":"fail","Package":"p"}`,
 		`{"Action":"fail","Package":"q"}`,
 	}, "\n")
-	failures, err := parseTestJSON(stream)
+	run, err := parseTestJSON(stream)
+	failures := run.Failures
 	if err != nil {
 		t.Fatalf("parseTestJSON: %v", err)
 	}
@@ -174,6 +175,64 @@ func TestParseTestJSONKeepsOnlyLeafFailures(t *testing.T) {
 	}
 	if failures[1].Package != "q" || failures[1].Test != "" {
 		t.Fatalf("second failure = %+v", failures[1])
+	}
+}
+
+// TestTheTestsThatStartedAreReadFromTheStream pins what the run knows of a
+// test apart from whether it failed: that go test started it. A package that
+// reports a pass with no test started has run nothing, and only this tells
+// that from a suite that passed.
+func TestTheTestsThatStartedAreReadFromTheStream(t *testing.T) {
+	stream := strings.Join([]string{
+		`{"Action":"start","Package":"p"}`,
+		`{"Action":"run","Package":"p","Test":"TestA"}`,
+		`{"Action":"run","Package":"p","Test":"TestA/sub"}`,
+		`{"Action":"pass","Package":"p","Test":"TestA"}`,
+		`{"Action":"run","Package":"p","Test":"TestB"}`,
+		`{"Action":"skip","Package":"p","Test":"TestB"}`,
+		`{"Action":"pass","Package":"p"}`,
+		`{"Action":"start","Package":"q"}`,
+		`{"Action":"pass","Package":"q"}`,
+	}, "\n")
+	run, err := parseTestJSON(stream)
+	if err != nil {
+		t.Fatalf("parseTestJSON: %v", err)
+	}
+	if !run.Ran("p", "TestA") || !run.Ran("p", "TestB") {
+		t.Errorf("started = %v, want both top-level tests of p, a skipped one included", run.Started)
+	}
+	if run.Ran("p", "TestA/sub") || run.Ran("q", "TestA") || len(run.Started["q"]) != 0 {
+		t.Errorf("started = %v, want no subtest and nothing in the package that started none", run.Started)
+	}
+
+	died := strings.Join([]string{
+		`{"Action":"run","Package":"p","Test":"TestA"}`,
+		`{"Action":"output","Package":"p","Test":"TestA","Output":"--- FAIL: TestA (0.00s)\n"}`,
+		`{"Action":"output","Package":"p","Test":"TestA","Output":"panic: boom\n"}`,
+		`{"Action":"fail","Package":"p","Test":"TestA"}`,
+		`{"Action":"output","Package":"p","Output":"FAIL\tp\t0.01s\n"}`,
+		`{"Action":"fail","Package":"p"}`,
+		`{"Action":"run","Package":"q","Test":"TestB"}`,
+		`{"Action":"fail","Package":"q","Test":"TestB"}`,
+		`{"Action":"output","Package":"q","Output":"FAIL\n"}`,
+		`{"Action":"output","Package":"q","Output":"FAIL\tq\t0.01s\n"}`,
+		`{"Action":"fail","Package":"q"}`,
+		`{"Action":"fail","Package":"r","FailedBuild":"r"}`,
+	}, "\n")
+	cut, err := parseTestJSON(died)
+	if err != nil {
+		t.Fatalf("parseTestJSON: %v", err)
+	}
+	if !cut.Cut["p"] || cut.Cut["q"] || !cut.Cut["r"] {
+		t.Errorf("cut = %v, want the binary that died in a test and the one that did not build, "+
+			"and not the one that ran to its end and failed", cut.Cut)
+	}
+
+	var merged TestRun
+	merged.Merge(run)
+	merged.Merge(TestRun{Started: map[string]map[string]bool{"q": {"TestC": true}}, Failures: []TestFailure{{Package: "q"}}})
+	if !merged.Ran("p", "TestA") || !merged.Ran("q", "TestC") || len(merged.Failures) != 1 {
+		t.Errorf("merged = %+v, want both invocations' tests and the one failure", merged)
 	}
 }
 

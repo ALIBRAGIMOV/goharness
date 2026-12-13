@@ -291,6 +291,66 @@ bounds. It prints `REPRODUCED`, `PASSES` or `UNAVAILABLE` for each and exits
 never replayed. A replay answers for the recorded failures only; a repair is
 finished by `goharness verify`.
 
+## The tests the repository already has
+
+A protected requirement is a test somebody wrote for the purpose and kept
+where a change could not rewrite it. A repository holds many more tests than
+that, and at the base revision every one of them is also something the change
+did not choose. They stop being independent the moment the change edits them,
+which is exactly when what they pinned is in question.
+
+So where a change touches a test file, or a fixture a test reads, the gate
+runs the base revision's suite as an evaluator nobody had to write. It checks
+the base revision out a second time and copies the change into that tree,
+except for test files and fixtures. What results is one real tree holding the
+base revision's tests beside the change's code: what is compiled, what is
+embedded, the module file, and any file the code opens while it runs are the
+change's, and the tests, their fixtures, their working directory and the
+paths their files were compiled under are the base revision's. The suite is
+built and run there. The base revision's own test binary, built in the base
+revision's worktree, is then the same in everything but the code.
+
+A test that passed at the base revision and fails there has had its
+expectation overturned. The report names it under `behaviour.baseSuite`, with
+the first lines the test printed and with its fate in the change:
+
+| `fate` | What the change did |
+|---|---|
+| `rewritten` | It holds a test of that name with other source, and that one passes. |
+| `deleted` | It holds no test of that name. |
+| `unchanged` | The test's source is as it was; a fixture, a helper or the suite's setup moved. |
+
+Each is confirmed before it is reported: three runs of the one test on the
+base revision's own build and three in the replay. A test that fails at the
+base revision too, one that did not answer the same way every run, and one
+the change's own suite fails as well are counted beside it and are not
+findings. The mechanism is in `internal/evaluate`, which only observes; what
+an observation means is decided in `internal/verify`, as for a requirement.
+
+Two things keep this from costing a second run of every suite. Only the
+tests that can answer differently are replayed: those whose own source
+changed or went away, and those that mention a declaration of the test files
+that did. Whatever every test starts from, a `TestMain`, an `init`, an import
+made for its effect, a variable a call sets, and any fixture, reaches every
+test, and then all of them run; that holds when the change adds one as much
+as when it edits one, because an added `TestMain` is how a suite is made to
+pass on code that changed. And a package whose test files and fixtures the
+change left alone is not replayed at all, because the change's own run of it
+is the base revision's suite.
+
+An API change leaves some base tests unable to compile. Those are taken out
+of the build and listed under `notCompiling`, together with everything in the
+test files that mentions what was taken out, so that no test is left to
+compile against another declaration of the same name and mean something
+else; a method takes its type with it. The rest still run. A suite is never
+rebuilt around its own `TestMain`, `init`, imports or variables set by a
+call: without them it would be a different suite.
+
+The finding is `GH-WEAK-005`, advisory. What it reports is a fact about two
+revisions; whether the change was meant to move that expectation is not
+something a run can know. The admission model says how a repository makes it
+blocking.
+
 ## Mutation, faults and evaluator strength
 
 The mutation check asks whether the tests observe what the change wrote. Its
@@ -434,3 +494,21 @@ a boundary, does any test notice?
 - An owner who writes a requirement with the fix in hand has not written an
   independent one. The gate records who protects a requirement, not how it
   was arrived at.
+- The base suite says an expectation moved and not whether it was meant to.
+  A base test that no longer compiles against the change is named and not
+  judged, which covers a change that renames what a test calls, or moves a
+  function its tests use from the code into a test file, and moves the
+  expectation in the same edit. A test that depends on another test having
+  run first is run alone when it is confirmed, and counts as failing at the
+  base revision as well.
+- An expectation written in code that is not a test, a constant in a helper
+  package the tests import, is the change's code and is replayed as the
+  change left it.
+- A fixture is known by convention: a file under `testdata`, or one named
+  `*.golden`. A golden file kept elsewhere under another name is taken for
+  the change's own data, and the base revision's tests then read the change's
+  copy of it.
+- An import counts as part of what every test starts from only when it is
+  blank. A package imported by name for what importing it does is not seen.
+- A package the change moved to another directory is named as moved and its
+  base tests are not replayed.

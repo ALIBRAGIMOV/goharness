@@ -202,6 +202,25 @@ func TestUnexaminedStillReportsRealExclusions(t *testing.T) {
 	}
 }
 
+// TestAFileAtTheModuleRootIsNotInADotDirectory covers the one directory whose
+// name begins with a dot and is not hidden: the module root, which a relative
+// path spells as a dot. A Go file there that the build leaves out was skipped
+// as if it sat in a directory the go command never reads, so it was reported
+// by nothing.
+func TestAFileAtTheModuleRootIsNotInADotDirectory(t *testing.T) {
+	root := buildModule(t)
+	writeSource(t, root, "hidden.go",
+		"//go:build ignore\n\npackage graph\n\n// Value is never compiled in this configuration.\nconst Value = 1\n")
+	g, err := change.LoadGraph(t.Context(), root)
+	if err != nil {
+		t.Fatalf("LoadGraph: %v", err)
+	}
+	unexamined, faults := g.Unexamined([]change.Entry{{Path: "hidden.go", Status: change.StatusAdded}})
+	if len(faults) != 0 || len(unexamined) != 1 || unexamined[0].Path != "hidden.go" {
+		t.Fatalf("a root file outside the build: unexamined = %+v, faults = %+v; want it reported", unexamined, faults)
+	}
+}
+
 // writeSource adds one file to an already built fixture module.
 func writeSource(t *testing.T, root, rel, content string) {
 	t.Helper()

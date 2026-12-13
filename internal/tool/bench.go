@@ -29,6 +29,11 @@ const (
 	BenchTime = "100ms"
 	// BenchSamples is how many measurements each side of a comparison gets.
 	BenchSamples = 3
+	// BenchConfirmSamples is how many more each side gets when a benchmark is
+	// measured again by itself. Such a run takes about a second, so the two
+	// revisions alternate under the same load, and five a side leave chance
+	// one ordering in 252 to separate them.
+	BenchConfirmSamples = 5
 )
 
 // BenchSample is one measurement of one benchmark.
@@ -108,6 +113,64 @@ const maxBrokenBenchmarks = 5
 // comparison interleave the two sides, and pass the Broken names of earlier
 // samples as skip so a failure is paid for once.
 func RunBenchmarks(ctx context.Context, runner Runner, dir string, patterns, skip []string) (BenchRun, error) {
+	return runBenchmarks(ctx, runner, dir, ".", patterns, skip)
+}
+
+// RunBenchmarksNamed executes only the named benchmarks in the given packages,
+// once.
+//
+// The go command matches a benchmark's name element by element, and a pattern
+// with more elements than a name has selects that benchmark's children and not
+// the benchmark. So the names are asked for by depth, in one run for each:
+// every element of a pattern is then the alternation of what the names hold at
+// that level. That can select a neighbour's child of the same name, which
+// costs its measurement, and never leaves a named benchmark out.
+func RunBenchmarksNamed(ctx context.Context, runner Runner, dir string, patterns, names []string) (BenchRun, error) {
+	out := BenchRun{Results: map[string]BenchResult{}, Broken: map[string]BrokenBenchmark{}}
+	for _, bench := range benchPatterns(names) {
+		run, err := runBenchmarks(ctx, runner, dir, bench, patterns, nil)
+		if err != nil {
+			return BenchRun{}, err
+		}
+		MergeBenchResults(out.Results, run.Results)
+		maps.Copy(out.Broken, run.Broken)
+	}
+	return out, nil
+}
+
+// repeatedName matches what the testing package appends to the second and
+// later sub-benchmarks of one name. It is added after a name is matched, so
+// the pattern has to ask for the name without it.
+var repeatedName = regexp.MustCompile(`#\d+$`)
+
+// benchPatterns returns one -bench expression for each depth the names have,
+// shallowest first.
+func benchPatterns(names []string) []string {
+	levels := map[int][][]string{}
+	for _, name := range names {
+		elements := strings.Split(name, "/")
+		if levels[len(elements)] == nil {
+			levels[len(elements)] = make([][]string, len(elements))
+		}
+		for i, element := range elements {
+			levels[len(elements)][i] = append(levels[len(elements)][i], repeatedName.ReplaceAllString(element, ""))
+		}
+	}
+	var out []string
+	for _, depth := range slices.Sorted(maps.Keys(levels)) {
+		parts := make([]string, 0, depth)
+		for _, elements := range levels[depth] {
+			slices.Sort(elements)
+			parts = append(parts, skipPattern(slices.Compact(elements)))
+		}
+		out = append(out, strings.Join(parts, "/"))
+	}
+	return out
+}
+
+func runBenchmarks(
+	ctx context.Context, runner Runner, dir, bench string, patterns, skip []string,
+) (BenchRun, error) {
 	run := BenchRun{Results: map[string]BenchResult{}, Broken: map[string]BrokenBenchmark{}}
 	if len(patterns) == 0 {
 		return run, nil
@@ -115,7 +178,7 @@ func RunBenchmarks(ctx context.Context, runner Runner, dir string, patterns, ski
 	skip = slices.Clone(skip)
 	for attempt := 0; ; attempt++ {
 		args := []string{
-			"test", "-run", "^$", "-bench", ".", "-benchmem",
+			"test", "-run", "^$", "-bench", bench, "-benchmem",
 			"-benchtime", BenchTime, "-count", "1", "-json",
 		}
 		if len(skip) > 0 {
@@ -145,9 +208,9 @@ func RunBenchmarks(ctx context.Context, runner Runner, dir string, patterns, ski
 	}
 }
 
-// skipPattern builds the -skip expression for whole benchmarks. A failing
-// sub-benchmark takes its parent with it, because the parent is what -skip
-// addresses and what the next sample must not start.
+// skipPattern builds the expression that names whole benchmarks, for -skip and
+// for -bench. A failing sub-benchmark takes its parent with it, because the
+// parent is what -skip addresses and what the next sample must not start.
 func skipPattern(names []string) string {
 	quoted := make([]string, 0, len(names))
 	for _, name := range names {

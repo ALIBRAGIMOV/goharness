@@ -154,7 +154,7 @@ claims that own them.
 | concurrency-safety | concurrency risk | `go test -race` on affected packages; the goroutine-lifecycle scan; the runtime goroutine-leak profile read by an injected `TestMain` |
 | bounded-resources | always; stricter under concurrency or network risk | the path analysis of transactions, locks and files (`resource-flow`, advisory); under risk: goroutine spawn in an unbounded loop, `time.After` in a loop, variable-sized buffered channels, `http.Client` without a timeout |
 | reliability | always; stricter under network risk | errcheck and errorlint class, panic-in-library scan, the `go fix` address-format analyzer; network risk adds timeout, cancellation and bounded-retry scans |
-| test-effectiveness | always; stricter under tests risk | `GH-TEST-*` natives; tests risk adds the anti-weakening comparison and mutation evidence; a change that edits code and no test gets the mutation check as an advisory probe |
+| test-effectiveness | always; stricter under tests risk | `GH-TEST-*` natives; a declared test that did not run (`GH-WEAK-006`); tests risk adds the anti-weakening comparison, the base revision's tests replayed against the change (`GH-WEAK-005`, advisory) and mutation evidence; a change that edits code and no test gets the mutation check as an advisory probe |
 | performance | hot-path risk | base/head benchmark comparison with `-benchmem` |
 | security | always; scan under dependency risk and in audit | gosec-class linters; the embedded vulnerability scanner |
 | operability | network or persistence risk | context propagation, shutdown and cleanup heuristics, resource closing |
@@ -167,7 +167,9 @@ claims that own them.
 - hot-path changes require base/head benchmark and allocation evidence;
 - network changes require timeout, cancellation and bounded-retry checks;
 - persistence changes require transaction pairing and migration evidence;
-- test changes require anti-weakening and mutation evidence;
+- test changes, and changes to a fixture under `testdata`, require
+  anti-weakening evidence, the base revision's suite replayed against the
+  change, and mutation evidence;
 - a run that carries protected requirements requires every one the change
   reaches to be met: one it breaks fails requirements-compliance
   (`GH-REQ-001`), one that cannot be decided leaves it INCONCLUSIVE, and an
@@ -346,6 +348,101 @@ name, runs no tests, so its functions are not shapes of the suite whatever
 the file says; a constraint typed above a failing test is the test's
 deletion, and is reported as one.
 
+## A test that did not run
+
+`go test` reports a package by the exit status of its test binary. A binary
+whose `TestMain` never calls `m.Run`, or that an `init` ends, exits zero with
+no test started, and one whose `TestMain` narrows the run starts only some.
+The test producers therefore compare two lists: the tests the build declares,
+and the top-level tests the run reported starting. Declared means a `Test`
+function, a fuzz target, or an example that states its output, read from the
+source of the files the go command compiles for this configuration. A
+declared test that did not start is `GH-WEAK-006`, required. Where none of a
+package's tests started it is one finding named by the package; otherwise
+each silent test is its own.
+
+The finding is produced at the base revision too, and the base revision runs
+the tests of any package that has one at head. A suite gated on an
+environment the run does not have is then pre-existing at both and does not
+block, whether or not the change adds a test to it; a suite the change
+stopped is new and does. Only a package whose binary did not reach its own
+end is left out: it did not build, or it died inside a test, and has said so
+as a failure.
+
+A run under the race detector does not compile a test file constrained to
+builds without it. Such a run is followed by a plain run of the packages that
+hold one, and both count.
+
+## Pinned expectations: the base suite
+
+The shape of a test says whether it can still fail. It does not say whether
+what the test expected still holds: an expected value rewritten from 6 to 8,
+a golden file regenerated, a row dropped from a table, a helper that asserts
+less, a `TestMain` added to put the old behaviour back for the tests alone,
+all leave every count as it was. The `pinned-expectations` obligation answers
+that by running the tests the base revision had.
+
+It runs where the change touched a test file in any way, or moved a fixture.
+A fixture is known by convention: a file under a `testdata` directory that no
+package compiles in, or a file named `*.golden`.
+
+The replay happens in a tree of its own. The base revision is checked out a
+second time, and every changed file that is not a test file and not a fixture
+is copied into it or removed from it as the change did. That tree is the base
+revision's tests and fixtures with the change's everything else: its code,
+what it embeds, its module file, the data its code reads while it runs. The
+suite is built and run there, and the base revision's own binary is built and
+run in the base revision's worktree, so the two differ in the code and in
+nothing a test can see of where it is. Neither the working tree nor the
+worktree the base revision is judged in is written.
+
+A test that fails in the replay is run three more times there and three times
+at the base revision. It is an overturned expectation, `GH-WEAK-005`, when it
+passed every run at the base revision and failed every run in the replay, and
+the change's own suite does not fail it. The finding carries what the base
+test reported and what the change did to the test: rewrote it, deleted it, or
+left it as it was and moved something it reads.
+
+What is replayed is what can differ. A test whose own source, and every
+declaration of the test files it mentions, is the same at both revisions is
+the same test in the change's suite, which already ran it; only the tests
+that are not are replayed. Source is compared byte for byte with its comments
+and with the imports of its file. A method marks its type. Anything every
+test starts from (`TestMain`, an `init`, an import made for its effect, a
+variable set by a call) replays the whole suite when the two revisions hold
+it differently, and that includes one the change adds; so does a fixture.
+`behaviour.baseSuite` records which it was. The replay runs under the run's
+deadline and has no limit of its own while there is one, so a base suite
+that takes long takes that long; a count of how far a stopped suite had got
+would differ from the next run's and is not reported.
+
+The other outcomes are counted and never findings: a test that fails at the
+base revision too pinned nothing; one that did not answer the same way three
+times on either build is unsteady; one the change's own suite also fails is a
+test failure and is reported as that. A test that ran nothing in the replay
+is counted under `skipped` and is not held: one that skipped itself, and one
+that passed with every one of its subtests skipped, which the testing package
+calls a pass. A test that needs a service, or a tool the checkout does not
+track, does that in the replay tree, and what it pins was not looked at. A
+base test that no longer compiles
+against the change is left out and named under `notCompiling`, with every
+declaration of the test files that mentions what was left out, so that
+nothing compiles against another declaration of the same name; a method goes
+with its type. `TestMain`, `init`, an import and a variable set by a call are
+never left out, and a suite that needs one of them removed is not replayed.
+
+The rule is advisory and experimental. An overturned expectation is what an
+intended change of behaviour looks like and what a regression looks like after
+its test was edited, and the run cannot tell which. A repository that wants
+the finding to stop a change raises it in `goharness.yaml`:
+
+    rules:
+      - id: GH-WEAK-005
+        classification: required
+
+That file is read from the base revision, so a change cannot raise or lower
+it for itself, and an intended change then takes a recorded exception.
+
 ## Benchmark evidence
 
 Benchmarks run in the packages the change edited, not across the closure,
@@ -357,6 +454,30 @@ Time is a regression only when the medians differ by more than the budget
 (default 15%) and the budget is still exceeded under the most conservative
 pairing the samples permit, head's fastest against base's slowest. Allocation
 counts are deterministic, so the budget alone decides there (default 10%).
+
+A slowdown the first sampling shows is a question and not yet a finding. That
+sampling runs every benchmark of the packages at one revision and then at the
+other, so one benchmark's turns on the two sides are tens of seconds apart,
+with the run's other checks at work beside them; among many benchmarks, one
+meets the machine's load at head on every turn and at base on none. Each
+benchmark the first sampling names is therefore measured again by itself,
+five samples a side, where a turn takes about a second and both revisions see
+the same load. That measurement says one of three things:
+
+- **slower**: every head sample is slower than every base sample, which on
+  unchanged code is one ordering in 252, and the medians are apart by more
+  than the budget. This is the finding.
+- **within**: the medians are within the budget. The first sampling met load,
+  and the benchmark is cleared.
+- **spread**: the medians are apart and the samples overlap. That neither
+  confirms nor clears, so the benchmark is measured again, up to three times.
+  One that never settles leaves the claim INCONCLUSIVE, as does one that
+  cannot be measured again at all: a slowdown seen once is not passed
+  because the machine was too busy to look twice.
+
+The price is a slowdown that exists only while the package's benchmarks run
+together, through state one of them leaves for the next: measured alone it
+does not show, and it is not reported.
 
 The pairing rests on each side's spread, so a benchmark compares only when it
 came back with every sample on both sides. `go test -json` can deliver one
@@ -385,6 +506,38 @@ doing, and the claim is INCONCLUSIVE naming it.
   direct dependents. It never produces an admission decision; its JSON
   carries `sufficientForCompletion: false`.
 
+### What a change reaches
+
+The scope of `verify` starts from the files the change touched and follows
+what is built or tested from them.
+
+- A Go file of a package selects that package and every package that depends
+  on it. The graph is loaded with the tests: a test file's imports are edges,
+  and a directory that holds tests and no other code is a package, tested
+  though never built.
+- A file a package is compiled from that is not Go, which is what its code
+  embeds and its assembly and C sources, selects that package the same way.
+- Any other file selects the tests of every package at or above its
+  directory; a file under a `testdata` directory also those of every package
+  below the directory that holds it; and any file is placed with the source
+  that spells it in a string: its own name anywhere in one, or a directory on
+  its path written as a path. Spelled by a test file, it selects that
+  package's tests. Spelled by other code, it is read by that package while it
+  runs, and the package counts as changed, dependents included.
+- A program the change reaches, by an edit or through anything it imports,
+  selects the tests that spell its directory as the end of a path, since a
+  test runs a program and cannot import it.
+- `go.mod`, `go.sum`, a workspace file, the vendor directory, and a file of
+  another module this one is built from out of a working tree (a directory
+  `replace`, another module of the workspace) put every package in scope, for
+  the build, vet and the linters as well as the tests.
+- A changed file none of this places is listed in `coverage.unplacedFiles`
+  and chose no test. A changed Go file no package compiles is still the
+  `change-visible` obligation, unproducible.
+
+Changed paths are read from git as they are; a name outside ASCII is the
+file's name and not git's quoted spelling of it.
+
 ### The base revision
 
 The base is an explicit `--base`; else the merge-base with the default
@@ -409,6 +562,19 @@ new it would lose every comparison against the code it was, so no comparison
 is attempted: `change.movedFrom` names the base directory, `change-visible`
 is unproducible, and the verdict is INCONCLUSIVE with the remedy of
 committing the move on its own and verifying the change against that commit.
+
+### A failure the base revision has in another way
+
+A finding present at both revisions is pre-existing. For a test failure the
+pairing is by the test's name, and it stands only where the base revision
+shows the same failure: the two descriptions agree once numbers and
+directories are taken out. The base revision is judged in a clean checkout,
+without what git does not track, so a test that needs an ignored file or a
+submodule's content fails there for want of it. A failure of another kind at
+head is then left `unattributed`, with both descriptions in the row, and the
+`base-comparison` obligation is unproducible: nothing shows the failure
+predates the change. A base revision whose `go.mod` builds the module from a
+directory of the working tree, by an absolute path, is not judged at all.
 
 ### A base that could not be judged
 
@@ -505,10 +671,11 @@ lines the change did not write.
 **`coverage`.** What the verdict rests on: the packages and files judged,
 the generated files exempted, the test packages, `leakInjectionBlocked`,
 `localScanNarrowed` with the directories examined, `baseTestPackages`,
-`mutation` with the counts described under "Mutation evidence", and `flow`
+`mutation` with the counts described under "Mutation evidence", `flow`
 with what the path analysis followed, released, reported, handed on, could
-not name and could not build. A verdict whose scope is invisible is not
-auditable.
+not name and could not build, and `unplacedFiles`, the changed files that
+chose no test because no package is built from them or sits above them. A
+verdict whose scope is invisible is not auditable.
 
 **`behaviour`.** Always present. `statement` is one sentence on what the
 verdict rests on for behaviour, and says so plainly when the run carried no
@@ -519,7 +686,12 @@ requirement with its status, transition, assurance and bounds;
 `notExercised[]` the ones the change did not reach; `bundles[]` each copy
 that judged and what protects it; `drift` the committed requirement files
 the change touched; `problems[]` any bundle that could not be used.
-`docs/behaviour.md` describes every field.
+`baseSuite` is what the base revision's own tests said about the change's
+code: `suites[]` one entry per package replayed, with counts that add up, and
+`overturned[]` one entry per test that passed before and fails on this code
+while the change's own suite does not show it, with its `fate`, `class` and
+`observed` lines. Both lists are empty when the change touched no test and no
+file a test reads. `docs/behaviour.md` describes every field.
 
 **Two axes on every finding.** `state` says whether the base revision
 already carried it: `new`, `preexisting`, `fixed`, `unattributed` where a

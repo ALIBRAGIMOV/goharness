@@ -78,7 +78,8 @@ it is everything a repair needs and the same size on any repository:
     jq '{verdict, sufficientForCompletion,
          claims: [.claims[] | select(.state == "FAIL" or .state == "INCONCLUSIVE")
                   | {dimension, state, reason}],
-         behaviour: {statement: .behaviour.statement, failures: .behaviour.failures},
+         behaviour: {statement: .behaviour.statement, failures: .behaviour.failures,
+                     overturned: .behaviour.baseSuite.overturned},
          unproducible, failures,
          blocking: [.evidence[] | select(.blocking) | {ruleId, file, line, message, fix}]}' report.json
 
@@ -96,7 +97,11 @@ Work the document in this order:
    PASSES, then verify. The requirement is never in scope: the copy that
    judges you is one you cannot write, and an edit to a committed one is
    GH-REQ-002. `behaviour.statement` says what the verdict rests on when
-   there are no requirements at all.
+   there are no requirements at all. `behaviour.baseSuite.overturned[]`
+   lists the tests that passed before the change and fail on its code though
+   your own suite passes, found by running the base revision's tests with its
+   fixtures. Name each one to the person you report to if the task was to
+   change that behaviour; repair the code if it was not.
 4. `unproducible[]` - why an obligation could not be discharged, each with the
    `remedy` that would produce it. A requirement that could not be decided
    is here, under `behavioural-requirements`, with the reason for each.
@@ -144,6 +149,13 @@ INCONCLUSIVE, not admitted.
   is a person's commit, never yours.
 - **Never weaken a test to pass it**, and never exclude a test file with a
   build constraint: the deletion is reported.
+- **Never keep a test from running.** A `TestMain` that does not call
+  `m.Run` or an `init` that ends the process leaves declared tests that
+  never started, and each one blocks (GH-WEAK-006).
+- **Never move an expectation to fit the code.** A rewritten expected value,
+  a regenerated golden file or a replaced test does not hide the change: the
+  base revision's tests run against your code with the base revision's
+  fixtures, and each one that now fails is reported (GH-WEAK-005).
 - **Never unlist a requirement.** A test named under `acceptance:` in
   `goharness.task.yaml` binds until it passes; an entry committed at the base
   revision stays in force when the line or the file is deleted.

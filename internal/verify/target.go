@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"go/format"
+	"io/fs"
 	"maps"
 	"os"
 	"path"
@@ -77,6 +78,10 @@ type target struct {
 	// moduleChanged records that the change edits go.mod or go.sum, which can
 	// move goimports's answer for a file whose own bytes did not.
 	moduleChanged bool
+	// inputs is where the changed files that are not Go source were placed:
+	// which packages are built from them, whose tests read them, and which of
+	// them are fixtures. Empty where the scope is not a change's.
+	inputs change.Inputs
 
 	// vulnDB records the snapshot the scan actually used, so the report can
 	// state which database produced the security evidence.
@@ -276,7 +281,9 @@ func (t *target) runCompile(ctx context.Context) (checkResult, error) {
 	for _, e := range t.graph.Errors() {
 		addFailure(e.File, e.Line, e.Column, e.Message)
 	}
-	patterns := t.graph.PatternsFor(t.packages)
+	// A directory of tests alone is in scope and is not something go build
+	// builds; its tests are compiled by the checks that run them.
+	patterns := t.graph.PatternsFor(t.graph.Buildable(t.packages))
 	if len(patterns) == 0 {
 		return checkResult{evidence: out}, nil
 	}
@@ -859,7 +866,7 @@ func (t *target) runRaceTests(ctx context.Context) (checkResult, error) {
 // and goroutine-leak-clean. Packages that already declare a TestMain cannot be
 // injected; they still run plainly, and the leak obligation is reported
 // unproducible for them rather than silently passed.
-func (t *target) runLeakRaceTests(ctx context.Context) (_ checkResult, err error) {
+func (t *target) runLeakRaceTests(ctx context.Context) (checkResult, error) {
 	patterns := t.graph.PatternsFor(t.testPackages)
 	if len(patterns) == 0 {
 		return checkResult{}, nil
@@ -885,11 +892,47 @@ func (t *target) runLeakRaceTests(ctx context.Context) (_ checkResult, err error
 		})
 	}
 
-	var failures []tool.TestFailure
+	run, err := t.raced(ctx, patterns, injectable, injectablePkgs)
+	if err != nil {
+		return checkResult{}, err
+	}
+
+	interpreted, err := t.interpretLeakRun(ctx, run.Failures)
+	if err != nil {
+		return checkResult{}, err
+	}
+	res.evidence = append(res.evidence, interpreted.evidence...)
+	res.unproducible = append(res.unproducible, interpreted.unproducible...)
+	plain, err := t.unraced(ctx)
+	if err != nil {
+		return checkResult{}, err
+	}
+	again, flakyPlain, err := t.confirmFailures(ctx, fresh(run.Failures, plain.Failures), nil)
+	if err != nil {
+		return checkResult{}, err
+	}
+	for _, f := range again {
+		res.evidence = append(res.evidence, t.testFailureEvidence(f))
+	}
+	res.unproducible = append(res.unproducible, flakyUnproducible(flakyPlain, false)...)
+	run.Merge(tool.TestRun{Started: plain.Started, Cut: plain.Cut})
+	silent, err := t.notRun(ctx, run, true)
+	if err != nil {
+		return checkResult{}, err
+	}
+	res.evidence = append(res.evidence, silent...)
+	return res, nil
+}
+
+// raced runs the tests under the race detector: the packages the leak check
+// can be injected into through an overlay, and the rest as they are.
+func (t *target) raced(
+	ctx context.Context, patterns, injectable []string, injectablePkgs []leakcheck.Package,
+) (run tool.TestRun, err error) {
 	if len(injectable) > 0 {
 		scratch, mkErr := os.MkdirTemp("", "goharness-leak-")
 		if mkErr != nil {
-			return checkResult{}, fmt.Errorf("creating leak-check scratch directory: %w", mkErr)
+			return tool.TestRun{}, fmt.Errorf("creating leak-check scratch directory: %w", mkErr)
 		}
 		defer func() {
 			if rmErr := os.RemoveAll(scratch); rmErr != nil && err == nil {
@@ -898,30 +941,23 @@ func (t *target) runLeakRaceTests(ctx context.Context) (_ checkResult, err error
 		}()
 		overlay, ovErr := leakcheck.Overlay(scratch, t.root, injectablePkgs)
 		if ovErr != nil {
-			return checkResult{}, ovErr
+			return tool.TestRun{}, ovErr
 		}
-		injected, runErr := tool.RunTests(ctx, t.engine.Runner, t.root, injectable,
+		injected, runErr := tool.ObserveTests(ctx, t.engine.Runner, t.root, injectable,
 			[]string{"-race", "-overlay", overlay})
 		if runErr != nil {
-			return checkResult{}, runErr
+			return tool.TestRun{}, runErr
 		}
-		failures = append(failures, injected...)
+		run.Merge(injected)
 	}
 	if rest := exceptPatterns(patterns, injectable); len(rest) > 0 {
-		plain, runErr := tool.RunTests(ctx, t.engine.Runner, t.root, rest, []string{"-race"})
+		plain, runErr := tool.ObserveTests(ctx, t.engine.Runner, t.root, rest, []string{"-race"})
 		if runErr != nil {
-			return checkResult{}, runErr
+			return tool.TestRun{}, runErr
 		}
-		failures = append(failures, plain...)
+		run.Merge(plain)
 	}
-
-	interpreted, err := t.interpretLeakRun(ctx, failures)
-	if err != nil {
-		return checkResult{}, err
-	}
-	res.evidence = append(res.evidence, interpreted.evidence...)
-	res.unproducible = append(res.unproducible, interpreted.unproducible...)
-	return res, nil
+	return run, nil
 }
 
 // interpretLeakRun splits a race run's failures into leaked goroutines, tests
@@ -1109,11 +1145,11 @@ func (t *target) runTestsWith(ctx context.Context, extra []string) (checkResult,
 	if t.raceTests && !slices.Contains(extra, "-race") {
 		extra = append(extra, "-race")
 	}
-	failures, err := tool.RunTests(ctx, t.engine.Runner, t.root, patterns, extra)
+	run, err := tool.ObserveTests(ctx, t.engine.Runner, t.root, patterns, extra)
 	if err != nil {
 		return checkResult{}, err
 	}
-	confirmed, flaky, err := t.confirmFailures(ctx, failures, extra)
+	confirmed, flaky, err := t.confirmFailures(ctx, run.Failures, extra)
 	if err != nil {
 		return checkResult{}, err
 	}
@@ -1121,7 +1157,162 @@ func (t *target) runTestsWith(ctx context.Context, extra []string) (checkResult,
 	for _, f := range confirmed {
 		out = append(out, t.testFailureEvidence(f))
 	}
-	return checkResult{evidence: out, unproducible: flakyUnproducible(flaky, slices.Contains(extra, "-race"))}, nil
+	raced := slices.Contains(extra, "-race")
+	if raced {
+		plain, err := t.unraced(ctx)
+		if err != nil {
+			return checkResult{}, err
+		}
+		again, flakyPlain, err := t.confirmFailures(ctx, fresh(run.Failures, plain.Failures), nil)
+		if err != nil {
+			return checkResult{}, err
+		}
+		for _, f := range again {
+			out = append(out, t.testFailureEvidence(f))
+		}
+		flaky = append(flaky, flakyPlain...)
+		run.Merge(tool.TestRun{Started: plain.Started, Cut: plain.Cut})
+	}
+	silent, err := t.notRun(ctx, run, raced)
+	if err != nil {
+		return checkResult{}, err
+	}
+	return checkResult{evidence: append(out, silent...), unproducible: flakyUnproducible(flaky, raced)}, nil
+}
+
+// notRun reports every test the scope's packages declare that go test did not
+// report starting.
+//
+// A package's result is the exit status of its test binary, and a binary can
+// exit zero having run nothing: its TestMain did not call m.Run, an init
+// ended the process, a flag was set before the tests began. What started is
+// read from the run's events, and what should have from the source the go
+// command compiles, because the binary is the one thing that cannot be asked.
+// A package whose binary did not reach its own end is left alone: it has said
+// so, and the tests after that point never had the chance.
+//
+// A package none of whose tests started is one finding, named by the package
+// and made at the base revision too: a suite that runs only where some
+// service is configured must not read as a suite the change stopped.
+func (t *target) notRun(ctx context.Context, run tool.TestRun, raced bool) ([]evidence.Evidence, error) {
+	var dirs []string
+	for _, pkg := range t.testPackages {
+		dir, _, ok := t.graph.DirAndName(pkg)
+		if !ok || run.Cut[pkg] {
+			continue
+		}
+		if rel, relErr := filepath.Rel(t.root, dir); relErr == nil {
+			dirs = append(dirs, filepath.ToSlash(rel))
+		}
+	}
+	compiled := t.graph.CompiledFiles()
+	declared, err := analyze.DeclaredTests(ctx, t.tree.FS(), dirs, func(rel string) (bool, error) {
+		if !raced {
+			return compiled[rel], nil
+		}
+		// A raced run is followed by a plain one for the files only a build
+		// without the detector compiles, so those count as well as the files
+		// only a build with it does.
+		_, only, err := analyze.RaceConstraint(t.tree.FS(), rel)
+		return compiled[rel] || only, err
+	})
+	if err != nil {
+		return nil, err
+	}
+	silent := map[string][]analyze.DeclaredTest{}
+	total := map[string]int{}
+	var order []string
+	for _, test := range declared {
+		pkg, ok := t.graph.PackageForFile(test.File)
+		if !ok {
+			continue
+		}
+		if total[pkg] == 0 {
+			order = append(order, pkg)
+		}
+		total[pkg]++
+		if !run.Ran(pkg, test.Name) {
+			silent[pkg] = append(silent[pkg], test)
+		}
+	}
+	var out []evidence.Evidence
+	for _, pkg := range order {
+		missing := silent[pkg]
+		// The rows name no file, as a test failure names none: which file a
+		// test is declared in can differ between two revisions that have the
+		// same suite silent, and a row placed in a file is a different row in
+		// each.
+		if len(missing) == total[pkg] {
+			e := t.newEvidence(policy.RuleTestNotRun, "go test", tool.GoVersion(),
+				evidence.SeverityError, "", 0, 0, pkg,
+				fmt.Sprintf("none of the %d test(s) this package declares was reported as started: go test saw the "+
+					"package finish and saw no test begin, so its result says nothing about them", total[pkg]))
+			e.Identity = policy.RuleTestNotRun + " " + pkg
+			out = append(out, e)
+			continue
+		}
+		for _, test := range missing {
+			e := t.newEvidence(policy.RuleTestNotRun, "go test", tool.GoVersion(),
+				evidence.SeverityError, "", 0, 0, pkg,
+				fmt.Sprintf("test %s, declared in %s, was not reported as started, while other tests of its package were",
+					test.Name, test.File))
+			e.Identity = policy.RuleTestNotRun + " " + pkg + " " + test.Name
+			out = append(out, e)
+		}
+	}
+	return out, nil
+}
+
+// unraced runs, without the race detector, the packages that hold a test file
+// only such a build compiles.
+//
+// A run under the detector never compiles those files, so their tests would
+// fail with nothing having started them. The packages are few and the second
+// run is theirs alone.
+func (t *target) unraced(ctx context.Context) (tool.TestRun, error) {
+	var pkgs []string
+	for _, pkg := range t.testPackages {
+		dir, _, ok := t.graph.DirAndName(pkg)
+		if !ok {
+			continue
+		}
+		rel, err := filepath.Rel(t.root, dir)
+		if err != nil {
+			continue
+		}
+		entries, err := fs.ReadDir(t.tree.FS(), filepath.ToSlash(rel))
+		if err != nil {
+			return tool.TestRun{}, fmt.Errorf("listing the tests in %s: %w", rel, err)
+		}
+		for _, entry := range entries {
+			if entry.IsDir() || !strings.HasSuffix(entry.Name(), "_test.go") {
+				continue
+			}
+			without, _, err := analyze.RaceConstraint(t.tree.FS(), path.Join(filepath.ToSlash(rel), entry.Name()))
+			if err != nil {
+				return tool.TestRun{}, err
+			}
+			if without {
+				pkgs = append(pkgs, pkg)
+				break
+			}
+		}
+	}
+	if len(pkgs) == 0 {
+		return tool.TestRun{}, nil
+	}
+	return tool.ObserveTests(ctx, t.engine.Runner, t.root, t.graph.PatternsFor(pkgs), nil)
+}
+
+// fresh returns the failures of a second run that the first did not have.
+func fresh(first, second []tool.TestFailure) []tool.TestFailure {
+	var out []tool.TestFailure
+	for _, f := range second {
+		if !slices.ContainsFunc(first, func(g tool.TestFailure) bool { return g.Package == f.Package && g.Test == f.Test }) {
+			out = append(out, f)
+		}
+	}
+	return out
 }
 
 // raceReport marks output the race detector wrote. A race it saw once is a real

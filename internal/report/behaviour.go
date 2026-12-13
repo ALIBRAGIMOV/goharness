@@ -26,6 +26,13 @@ type Behaviour struct {
 	NotExercised []verify.RequirementSkipped `json:"notExercised"`
 	Drift        verify.RequirementDrift     `json:"drift"`
 	Problems     []string                    `json:"problems"`
+	// BaseSuite is what the base revision's own tests, with the fixtures they
+	// had there, said about the change's code. It is empty when the change
+	// touched no test and no file a test reads, because the change's own
+	// suite is then the base revision's. An entry in its Overturned list is a
+	// test that passed before and fails on this code while the change's own
+	// copy of the suite does not show it.
+	BaseSuite verify.ExpectationsReport `json:"baseSuite"`
 }
 
 // BehaviourSummary counts the requirements by what became of them.
@@ -45,8 +52,12 @@ func buildBehaviour(r verify.Result) Behaviour {
 		Statement: noRequirements,
 		Failures:  []verify.BehaviourFailure{}, Requirements: []verify.RequirementResult{},
 		Bundles: []verify.RequirementBundle{}, NotExercised: []verify.RequirementSkipped{},
-		Drift:    verify.RequirementDrift{Modified: []string{}, Removed: []string{}, Added: []string{}},
-		Problems: []string{},
+		Drift:     verify.RequirementDrift{Modified: []string{}, Removed: []string{}, Added: []string{}},
+		Problems:  []string{},
+		BaseSuite: verify.ExpectationsReport{Suites: []verify.SuiteReplay{}, Overturned: []verify.OverturnedTest{}},
+	}
+	if r.Expectations != nil {
+		out.BaseSuite = *r.Expectations
 	}
 	report := r.Requirements
 	if report == nil {
@@ -97,6 +108,7 @@ const maxStatement = 96
 
 func writeBehaviour(b *strings.Builder, p Palette, r verify.Result) {
 	section := buildBehaviour(r)
+	defer writeBaseSuite(b, p, section.BaseSuite)
 	if r.Requirements == nil {
 		fmt.Fprintf(b, "%s\n", p.dim("behaviour: "+section.Statement))
 		return
@@ -145,6 +157,68 @@ func writeRequirement(
 	default:
 		fmt.Fprintf(b, "  %s %s  %s\n", p.warn("unverifiable"), res.ID, res.Reason)
 	}
+}
+
+// maxOverturnedShown keeps a change that moved a whole suite readable; the
+// JSON document carries every test.
+const maxOverturnedShown = 12
+
+// writeBaseSuite says what the base revision's tests made of the change, one
+// line per package and one per overturned test.
+func writeBaseSuite(b *strings.Builder, p Palette, suite verify.ExpectationsReport) {
+	if len(suite.Suites) == 0 {
+		return
+	}
+	fmt.Fprintf(b, "\nbase suite: the base revision's tests and fixtures, run against this change's code\n")
+	for _, replay := range suite.Suites {
+		fmt.Fprintf(b, "  %s  %s\n", replay.Package, p.dim(replayNote(replay)))
+	}
+	for i, o := range suite.Overturned {
+		if i == maxOverturnedShown {
+			fmt.Fprintf(b, "  %s\n", p.dim(fmt.Sprintf("and %d more overturned test(s) in behaviour.baseSuite.overturned",
+				len(suite.Overturned)-maxOverturnedShown)))
+			break
+		}
+		seen := "it reported nothing"
+		if len(o.Observed) > 0 {
+			seen = o.Observed[0]
+		}
+		fmt.Fprintf(b, "  %s %s in %s (%s by the change)  %s\n",
+			p.warn("overturned  "), o.Test, o.File, o.Fate, truncate(seen, maxStatement))
+	}
+	if len(suite.Overturned) > 0 {
+		fmt.Fprintf(b, "  %s\n", p.dim("an overturned test passed before the change and fails on its code; "+
+			"confirm each was meant, since the change's own tests no longer say"))
+	}
+}
+
+// replayNote is one package's replay in counts, leaving out the zeroes.
+func replayNote(r verify.SuiteReplay) string {
+	if r.Problem != "" && r.Replayed == 0 {
+		return "not replayed: " + r.Problem
+	}
+	parts := []string{fmt.Sprintf("%d replayed, %d held", r.Replayed, r.Held)}
+	for _, count := range []struct {
+		n    int
+		what string
+	}{
+		{r.Overturned, "overturned"},
+		{r.Broken, "failing in the change's own suite too"},
+		{r.FailingAtBase, "failing at the base revision too"},
+		{r.Unsteady, "unsteady"},
+		{r.Unconfirmed, "failed and not run again"},
+		{r.Skipped, "skipped themselves and said nothing"},
+		{len(r.NotCompiling), "no longer compile and were left out"},
+	} {
+		if count.n > 0 {
+			parts = append(parts, fmt.Sprintf("%d %s", count.n, count.what))
+		}
+	}
+	note := strings.Join(parts, ", ")
+	if r.Problem != "" {
+		note += "; " + r.Problem
+	}
+	return note
 }
 
 // metNote says what a met requirement's evidence is, in the words the bounds

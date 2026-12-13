@@ -352,6 +352,12 @@ func (r mutantRunner) nearPass(ctx context.Context, mutants []analyze.Mutant) (m
 		if len(scope) == 0 {
 			continue
 		}
+		// This path makes no unmutated run of its own. What it knows of the
+		// suite as it stands is what the run's test evidence already says.
+		if r.c.failsAsItStands(scope) {
+			outcome.unjudged++
+			continue
+		}
 		attempt, err := r.one(ctx, i, mutant, scope, r.perMutant)
 		if err != nil {
 			return outcome, nil, err
@@ -391,6 +397,12 @@ func (r mutantRunner) widePass(ctx context.Context, survivors []candidate, outco
 			confirmed = append(confirmed, s.mutant)
 			continue
 		}
+		// A wider scope whose tests fail without the mutant can neither kill
+		// it nor confirm that it survives.
+		if r.c.failsAsItStands(scope) {
+			outcome.unconfirmed++
+			continue
+		}
 		attempt, err := r.one(ctx, s.index, s.mutant, scope, r.perMutant)
 		if err != nil {
 			return err
@@ -406,6 +418,20 @@ func (r mutantRunner) widePass(ctx context.Context, survivors []candidate, outco
 	}
 	outcome.survived = confirmed
 	return nil
+}
+
+// failsAsItStands reports whether the change's own suite failed a test in any
+// of the packages a mutant would be offered to. A mutant that "fails" tests
+// which fail without it has been noticed by nothing.
+func (c *comparison) failsAsItStands(patterns []string) bool {
+	for identity := range c.failing {
+		// The identity of a test failure is its rule, its package and its test.
+		fields := strings.Fields(identity)
+		if len(fields) >= 2 && slices.Contains(patterns, fields[1]) {
+			return true
+		}
+	}
+	return false
 }
 
 // budgetExhausted reports whether the mutation budget has run out. A spent

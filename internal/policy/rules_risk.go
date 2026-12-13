@@ -26,6 +26,8 @@ const (
 	RuleSkipAdded         = "GH-WEAK-002"
 	RuleTestDeleted       = "GH-WEAK-003"
 	RuleToleranceWidened  = "GH-WEAK-004"
+	RuleExpectationMoved  = "GH-WEAK-005"
+	RuleTestNotRun        = "GH-WEAK-006"
 	RuleMutantsSurvived   = "GH-MUT-001"
 	RuleMutantUnnoticed   = "GH-MUT-002"
 	RuleMutantSurvived    = "GH-MUT-003"
@@ -346,6 +348,28 @@ func diffEvidenceRules() []Rule {
 			Consequence:    ConsequenceStructural,
 			Rationale:      "A loosened bound can be a correct recalibration or a way to hide a regression; the diff cannot tell which, so a human must.",
 			Enforcement:    "anti-weakening diff, base against head (internal/analyze)",
+			DocURL:         modelDoc,
+		},
+		{
+			ID:             RuleExpectationMoved,
+			Title:          "Test that passed at the base revision fails against the change",
+			Pack:           PackDiffEvidence,
+			Classification: ClassAdvisory,
+			Lifecycle:      LifecycleExperimental,
+			Consequence:    ConsequenceSilentLoss,
+			Rationale:      "The base revision's test, with the fixtures it had there, fails when it is compiled against this change's code, and the change's own copy of the suite does not fail: the change rewrote the test, deleted it, or regenerated what it reads. That is what an intended change of behaviour looks like, and it is also what a regression looks like after the test was edited to accept it. The run can show that the expectation moved; whether it was meant to is a person's to say, so the rule advises until a project makes it required in goharness.yaml.",
+			Enforcement:    "base-suite replay: the base revision's tests and fixtures against the change's code (internal/evaluate, internal/verify)",
+			DocURL:         behaviourDoc,
+		},
+		{
+			ID:             RuleTestNotRun,
+			Title:          "Declared test did not run",
+			Pack:           PackDiffEvidence,
+			Classification: ClassRequired,
+			Lifecycle:      LifecycleRequired,
+			Consequence:    ConsequenceSilentLoss,
+			Rationale:      "A test function the build compiles and nothing started has judged nothing, and go test reports the package as passing all the same: a TestMain that does not call m.Run, an init that ends the process, a flag set before the tests begin. The finding is compared like any other, so a suite the base revision did not run either is the repository's gap, and one that ran there and does not run here is evidence the change removed.",
+			Enforcement:    "the tests the build declares against the tests go test reported starting (internal/analyze, internal/verify)",
 			DocURL:         modelDoc,
 		},
 		{

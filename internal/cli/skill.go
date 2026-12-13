@@ -141,7 +141,11 @@ func reportSkill(out *printer) {
 			out.linef("%s agent skill    %s: %s (%s)", optionalMark, target.Agent, status, target.Path)
 			out.linef("      optional: verification does not use it; `goharness skill install` adds it for an agent")
 		case skill.Outdated:
-			out.linef("%s agent skill    %s: %s (%s)", mark(false), target.Agent, status, target.Path)
+			// A stale copy tells an agent an older protocol. That is worth
+			// fixing and is no fault in the verifier, which the failure mark
+			// is kept for: the doctor went on to call the machine healthy
+			// under two lines that said it had failed.
+			out.linef("[warn] agent skill    %s: %s (%s)", target.Agent, status, target.Path)
 			out.linef("      fix: goharness skill install")
 		case skill.Foreign:
 			out.linef("%s agent skill    %s: %s (%s)", optionalMark, target.Agent, status, target.Path)

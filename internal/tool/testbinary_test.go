@@ -127,3 +127,74 @@ func TestABuildThatFailsIsAnAnswerAndNotAnError(t *testing.T) {
 		t.Errorf("go build was run with %v, want the overlay passed on", withOverlay.args[0])
 	}
 }
+
+// TestASubtestIsNotCountedAsATest pins what a suite's counts are of. A
+// subtest's result reaches the stream on a line of its own, and counted beside
+// its parent it made one test read as two, the second of which could never be
+// run again by name.
+func TestASubtestIsNotCountedAsATest(t *testing.T) {
+	stdout := strings.Join([]string{
+		"\x16=== RUN   TestTable",
+		"\x16=== RUN   TestTable/large",
+		"\x16--- FAIL: TestTable/large (0.00s)",
+		"\x16    --- FAIL: TestTable/small (0.00s)",
+		"\x16--- FAIL: TestTable (0.00s)",
+		"\x16=== RUN   TestOther",
+		"\x16=== PAUSE TestOther",
+		"\x16=== RUN   TestLast",
+		"\x16--- PASS: TestLast (0.00s)",
+		"\x16=== CONT  TestOther",
+	}, "\n")
+	stream := ParseSuiteStream(stdout)
+	if !slices.Equal(stream.Failed, []string{"TestTable"}) || !slices.Equal(stream.Passed, []string{"TestLast"}) {
+		t.Errorf("failed = %v, passed = %v; want the one failing test and the one passing", stream.Failed, stream.Passed)
+	}
+	if stream.Unfinished != "TestOther" || stream.Finished {
+		t.Errorf("unfinished = %q, finished = %t; want the test that was continued and never reported", stream.Unfinished, stream.Finished)
+	}
+}
+
+// TestATestWhoseEverySubtestSkippedSaidNothing pins what a pass is worth. The
+// testing package passes a test none of whose subtests failed, so a test that
+// only loops over cases, each of which skips for want of a service or a tool,
+// passes with nothing run. Counted as a pass, it made a suite replayed in a
+// tree without that tool read as a suite that held.
+func TestATestWhoseEverySubtestSkippedSaidNothing(t *testing.T) {
+	stdout := strings.Join([]string{
+		// Results as they are streamed: each subtest when it ends, then its parent.
+		"\x16=== RUN   TestEveryCaseSkips",
+		"\x16=== RUN   TestEveryCaseSkips/root",
+		"\x16--- SKIP: TestEveryCaseSkips/root (0.00s)",
+		"\x16=== RUN   TestEveryCaseSkips/subdir",
+		"\x16--- SKIP: TestEveryCaseSkips/subdir (0.00s)",
+		"\x16--- PASS: TestEveryCaseSkips (0.00s)",
+		// And as they are printed together: the parent first, its subtests indented.
+		"\x16=== RUN   TestNestedCasesSkip",
+		"\x16--- PASS: TestNestedCasesSkip (0.00s)",
+		"\x16    --- PASS: TestNestedCasesSkip/group (0.00s)",
+		"\x16        --- SKIP: TestNestedCasesSkip/group/a (0.00s)",
+		"\x16        --- SKIP: TestNestedCasesSkip/group/b (0.00s)",
+		"\x16=== RUN   TestOneCaseRan",
+		"\x16--- SKIP: TestOneCaseRan/needs_a_service (0.00s)",
+		"\x16--- PASS: TestOneCaseRan/pure (0.00s)",
+		"\x16--- PASS: TestOneCaseRan (0.00s)",
+		"\x16=== RUN   TestNoSubtests",
+		"\x16--- PASS: TestNoSubtests (0.00s)",
+		"\x16=== RUN   TestFailsBesideSkips",
+		"\x16--- SKIP: TestFailsBesideSkips/a (0.00s)",
+		"\x16--- FAIL: TestFailsBesideSkips (0.00s)",
+		"\x16=== RUN   TestSkipsItself",
+		"\x16--- SKIP: TestSkipsItself (0.00s)",
+		"\x16PASS",
+	}, "\n")
+	stream := ParseSuiteStream(stdout)
+	if want := []string{"TestOneCaseRan", "TestNoSubtests"}; !slices.Equal(stream.Passed, want) {
+		t.Errorf("passed = %v, want the tests in which something ran: %v", stream.Passed, want)
+	}
+	if want := []string{"TestEveryCaseSkips", "TestNestedCasesSkip", "TestSkipsItself"}; !slices.Equal(stream.Skipped, want) {
+		t.Errorf("skipped = %v, want the tests that ran nothing: %v", stream.Skipped, want)
+	}
+	if want := []string{"TestFailsBesideSkips"}; !slices.Equal(stream.Failed, want) {
+		t.Errorf("failed = %v, want %v", stream.Failed, want)
+	}
+}

@@ -52,6 +52,7 @@ type checkResult struct {
 	unproducible []admission.Unproducible
 	mutation     *MutationCoverage
 	requirements *RequirementsReport
+	expectations *ExpectationsReport
 	flow         *flow.Stats
 }
 
@@ -122,6 +123,11 @@ type ExecutionPlan struct {
 	// run that looked at less than its scope has to say so, or an ADMITTED
 	// cannot be audited by the person who stands behind it.
 	LocalScope []string
+	// Unplaced names the changed files that are no package's input: nothing
+	// builds from them, no package sits at or above them and no source names
+	// them, so they chose no test. A reader who knows a test reads one of them has to be able to see
+	// that the run did not.
+	Unplaced []string
 }
 
 // CheckIDs lists the planned check IDs in execution order.
